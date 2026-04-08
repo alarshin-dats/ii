@@ -1,0 +1,116 @@
+@startuml Sequence_Search
+title Диаграмма последовательности — Полнотекстовый поиск (автодополнение, фасеты, индексация)
+
+actor       "Покупатель"     as Customer
+participant "SPA Frontend"   as SPA
+participant "API Backend\n(Symfony)" as API
+participant "Redis"          as Redis
+database    "PostgreSQL"     as DB
+participant "MeiliSearch"    as Search
+participant "Async Worker\n(Messenger)" as Worker
+
+== Автодополнение (autocomplete) ==
+Customer -> SPA : Начинает вводить\nтекст в строку поиска
+
+note over SPA
+  Debounce: 300ms.
+  Минимум 2 символа
+  для запроса.
+end note
+
+SPA -> API : GET /api/v1/search/autocomplete\n?q=крас
+
+API -> Redis : GET cache:autocomplete:крас
+alt Cache HIT (TTL 60 сек)
+    Redis --> API : cached suggestions
+else Cache MISS
+    API -> Search : GET /indexes/products/search\n{q: "крас", limit: 5,\nattributesToRetrieve:\n["id", "name", "price", "image_url"]}
+    Search --> API : {hits: [\n  {name: "Красная куртка", ...},\n  {name: "Красные кроссовки", ...},\n  ...]}
+    API -> Redis : SET cache:autocomplete:крас\nEX 60
+end
+
+API --> SPA : 200 OK {suggestions: [\n  {id, name, price, image_url}\n]}
+SPA --> Customer : Выпадающий список\nс подсказками (до 5)
+
+== Полнотекстовый поиск с фасетами ==
+Customer -> SPA : Нажимает Enter\nили выбирает подсказку
+
+SPA -> API : GET /api/v1/search/products\n?q=куртка\n&category=верхняя-одежда\n&price_min=1000&price_max=10000\n&rating_min=4\n&sort=price_asc\n&page=1&limit=20
+
+API -> Search : POST /indexes/products/search\n{q: "куртка",\nfilter: [\n  "category_slug = верхняя-одежда",\n  "price >= 1000",\n  "price <= 10000",\n  "avg_rating >= 4",\n  "is_active = true"\n],\nsort: ["price:asc"],\nfacets: [\n  "category_slug",\n  "brand",\n  "color",\n  "size",\n  "price_range"\n],\noffset: 0,\nlimit: 20,\nattributesToHighlight: ["name", "description"]}
+
+Search --> API : {\nhits: [{id, name, price, avg_rating,\nreview_count, image_url,\n_formatted: {name: "<em>Куртка</em>..."}}, ...],\nestimatedTotalHits: 142,\nfacetDistribution: {\n  category_slug: {"верхняя-одежда": 80, ...},\n  brand: {"Nike": 25, "Adidas": 18, ...},\n  color: {"Красный": 12, "Синий": 8, ...},\n  size: {"M": 30, "L": 28, "XL": 20, ...}\n},\nprocessingTimeMs: 12\n}
+
+API --> SPA : 200 OK {\n  items: [products with highlights],\n  total: 142,\n  facets: {categories, brands,\n  colors, sizes, price_ranges},\n  pagination: {page, limit, total_pages}\n}
+
+SPA --> Customer : Результаты поиска:\n— список товаров с подсветкой\n— фасетные фильтры (слева)\n— сортировка\n— пагинация
+
+== Фильтрация по фасету ==
+Customer -> SPA : Отмечает фильтр\n"Бренд: Nike"
+
+note over SPA
+  SPA обновляет query params
+  и повторяет запрос.
+  Не перезагружает страницу.
+end note
+
+SPA -> API : GET /api/v1/search/products\n?q=куртка\n&category=верхняя-одежда\n&brand=nike\n&price_min=1000&price_max=10000\n&rating_min=4\n&sort=price_asc\n&page=1
+
+API -> Search : POST /indexes/products/search\n(с доп. фильтром brand = nike)
+Search --> API : {hits: [...], estimatedTotalHits: 25, ...}
+API --> SPA : 200 OK {filtered results + updated facets}
+SPA --> Customer : Обновлённые результаты\n(25 товаров Nike)
+
+== Индексация: создание/обновление товара ==
+note over Worker, Search
+  Индексация выполняется асинхронно
+  через Symfony Messenger.
+  API dispatch'ит event —
+  Worker обрабатывает.
+end note
+
+Worker -> DB : SELECT product + variants\n+ category + images\nWHERE id = ?
+
+Worker -> Worker : Формирование документа:\n{id, name, description, price,\ncategory_slug, category_name,\nbrand, avg_rating, review_count,\nstock, is_active, image_url,\nvariants: [{sku, name, price, stock,\nattributes: {color, size}}],\ncreated_at}
+
+Worker -> Search : PUT /indexes/products/documents\n[{document}]
+Search --> Worker : {taskUid: 123, status: "enqueued"}
+
+note right of Search
+  MeiliSearch обрабатывает
+  индексацию асинхронно.
+  Typo tolerance, stemming,
+  synonyms — настраиваются
+  при создании индекса.
+end note
+
+== Индексация: удаление товара ==
+Worker -> Search : DELETE /indexes/products/documents/{id}
+Search --> Worker : {taskUid: 124}
+
+== Индексация: массовый реиндекс ==
+note over Worker
+  Используется при начальной
+  настройке или после
+  миграции данных.
+  Запускается через CLI-команду.
+end note
+
+Worker -> DB : SELECT products\nJOIN categories, images\nWHERE is_active = true\nORDER BY id\nLIMIT 1000 OFFSET ?
+
+loop Batch по 1000 товаров
+    Worker -> Worker : Формирование batch документов
+    Worker -> Search : PUT /indexes/products/documents\n[{batch of 1000}]
+    Search --> Worker : {taskUid}
+end
+
+== Настройка индекса (при деплое) ==
+note over API, Search
+  Выполняется однократно
+  при деплое / миграции.
+end note
+
+API -> Search : PATCH /indexes/products/settings\n{\nsearchableAttributes:\n  ["name", "description", "category_name", "brand"],\nfilterableAttributes:\n  ["category_slug", "brand", "color", "size",\n  "price", "avg_rating", "is_active"],\nsortableAttributes:\n  ["price", "avg_rating", "created_at", "review_count"],\nfaceting: {maxValuesPerFacet: 100},\ntypoTolerance: {enabled: true},\nsynonyms: {"кроссовки": ["кеды", "сникеры"],\n"футболка": ["тишка", "t-shirt"]}\n}
+Search --> API : OK
+
+@enduml

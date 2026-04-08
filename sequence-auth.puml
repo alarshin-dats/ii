@@ -1,0 +1,282 @@
+@startuml Sequence_Auth
+title Диаграмма последовательности — Аутентификация (CAPTCHA, JWT, 2FA, email-верификация, guest cart merge)
+
+actor       "Покупатель"     as Customer
+participant "SPA Frontend"   as SPA
+participant "Nginx / WAF"    as Nginx
+participant "API Backend\n(Symfony)" as API
+database    "PostgreSQL"     as DB
+participant "Redis"          as Redis
+participant "CAPTCHA-сервис" as Captcha
+participant "Email-сервис\n(async)" as Email
+participant "WebSocket\n(Mercure)" as WS
+
+== Регистрация ==
+Customer -> SPA : Заполняет форму регистрации\n(email, password, name)\nРешает CAPTCHA
+
+SPA -> Nginx : POST /api/v1/auth/register\n{email, password, name, captcha_token}
+Nginx -> Nginx : Rate limit check (IP)
+Nginx -> API : Forward request
+
+API -> Captcha : POST /siteverify\n{captcha_token, secret}
+Captcha --> API : {success: true}
+
+API -> DB : SELECT user WHERE email = ?
+DB --> API : null (не найден)
+API -> API : Хеширование пароля\n(password_hash_sodium / argon2id)
+API -> DB : INSERT INTO users\n(role: 'customer', gdpr_consent: true,\nemail_verified_at: NULL)
+API -> DB : INSERT INTO gdpr_consents\n(type: 'privacy_policy', granted: true)
+API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'user')
+DB --> API : OK
+
+API -> API : Генерация JWT access_token (15 мин)\n+ refresh_token (30 дней)
+API -> DB : INSERT INTO refresh_tokens
+
+' Email verification token
+API -> API : Генерация verification token\n(crypto_random_string)
+API -> DB : INSERT INTO email_verification_tokens\n{user_id, token_hash: SHA256(token),\nexpires_at: +24h}
+API ->> Email : [async] Письмо с ссылкой\nверификации email
+
+API --> Nginx : 201 Created {user, access_token, refresh_token}
+Nginx --> SPA : 201 Created
+SPA -> SPA : Сохранить access_token (memory)\nrefresh_token (httpOnly cookie)
+SPA --> Customer : Регистрация успешна.\nПодтвердите email по ссылке
+
+== Подтверждение email ==
+Customer -> SPA : Переходит по ссылке\nиз письма
+
+SPA -> API : POST /api/v1/auth/verify-email\n{token}
+API -> DB : SELECT email_verification_tokens\nWHERE token_hash = SHA256(?)\nAND expires_at > NOW()
+
+alt Токен валиден
+    API -> DB : BEGIN TRANSACTION
+    API -> DB : UPDATE users\nSET email_verified_at = NOW()
+    API -> DB : DELETE FROM email_verification_tokens\nWHERE user_id = ?
+    API -> DB : INSERT INTO audit_log\n(action: 'email_verified')
+    API -> DB : COMMIT
+    API --> SPA : 200 OK {message: "Email подтверждён"}
+    SPA --> Customer : Email успешно подтверждён
+else Токен истёк / невалиден
+    API --> SPA : 400 Bad Request
+    SPA --> Customer : Ссылка недействительна.\nЗапросите повторно
+end
+
+== Повторная отправка верификации ==
+Customer -> SPA : Нажимает "Отправить повторно"
+SPA -> API : POST /api/v1/auth/resend-verification
+
+API -> Redis : GET resend_verification:{user_id}
+alt Rate limit: отправлено < 60 сек назад
+    API --> SPA : 429 Too Many Requests\n{retry_after: N}
+    SPA --> Customer : Подождите перед\nповторной отправкой
+else Можно отправить
+    API -> DB : DELETE FROM email_verification_tokens\nWHERE user_id = ?
+    API -> API : Генерация нового токена
+    API -> DB : INSERT INTO email_verification_tokens
+    API -> Redis : SET resend_verification:{user_id}\nEX 60 (rate limit)
+    API ->> Email : [async] Новое письмо
+    API --> SPA : 200 OK
+    SPA --> Customer : Письмо отправлено повторно
+end
+
+== Авторизация (с 2FA) ==
+Customer -> SPA : Вводит email и пароль,\nрешает CAPTCHA
+SPA -> Nginx : POST /api/v1/auth/login\n{email, password, captcha_token}
+Nginx -> Nginx : Rate limit check
+Nginx -> API : Forward
+
+API -> Captcha : Верификация CAPTCHA
+Captcha --> API : {success: true}
+
+API -> DB : SELECT user + user_2fa_secrets\nWHERE email = ?\nAND is_active = true AND deleted_at IS NULL
+DB --> API : user (с password_hash, 2fa_secret)
+API -> API : password_verify (argon2id)
+
+alt Пароль верный
+    alt 2FA включена (user_2fa_secrets.is_enabled = true)
+        API -> Redis : SET 2fa_pending:{random_id}\n{user_id} EX 300 (5 мин)
+        API --> SPA : 200 OK {requires_2fa: true,\n2fa_token: random_id}
+        SPA --> Customer : Введите код из\nприложения-аутентификатора
+    else 2FA не включена
+        API -> API : Проверка гостевой корзины\n(X-Cart-Token header)
+        note right of API
+          Если есть X-Cart-Token,
+          выполняется merge
+          гостевой корзины
+          (см. блок ниже)
+        end note
+        API -> DB : UPDATE users SET last_login_at = NOW()
+        API -> DB : INSERT INTO audit_log (action: 'login')
+        API -> API : Генерация JWT + refresh_token
+        API -> DB : INSERT INTO refresh_tokens
+        API --> SPA : 200 OK {user, access_token, refresh_token}
+        SPA -> SPA : Сохранить токены
+        SPA --> Customer : Авторизация успешна
+    end
+else Пароль неверный
+    API -> DB : INSERT INTO audit_log\n(action: 'login_failed')
+    API -> Redis : INCR failed_login:{email}
+    Redis --> API : count
+
+    alt Превышен лимит попыток (>5)
+        API --> SPA : 429 Too Many Requests\n{lockout_until}
+        SPA --> Customer : Аккаунт временно\nзаблокирован (15 мин)
+    else В пределах лимита
+        API --> SPA : 401 Unauthorized
+        SPA --> Customer : Неверный email или пароль
+    end
+end
+
+== Подтверждение 2FA ==
+Customer -> SPA : Вводит 6-значный TOTP-код
+SPA -> API : POST /api/v1/auth/2fa/verify\n{2fa_token, code}
+
+API -> Redis : GET 2fa_pending:{2fa_token}
+alt Pending 2FA найден
+    API -> DB : SELECT user_2fa_secrets\nWHERE user_id = ?
+    API -> API : Расшифровать secret (AES-256)\nПроверить TOTP-код (RFC 6238)
+
+    alt Код верный
+        API -> Redis : DEL 2fa_pending:{2fa_token}
+        API -> API : Merge гостевой корзины\n(если X-Cart-Token)
+        API -> DB : UPDATE users SET last_login_at
+        API -> DB : INSERT INTO audit_log (action: 'login')
+        API -> API : Генерация JWT + refresh_token
+        API -> DB : INSERT INTO refresh_tokens
+        API --> SPA : 200 OK {user, access_token, refresh_token}
+        SPA --> Customer : Авторизация успешна
+    else Код неверный
+        API -> Redis : INCR 2fa_attempts:{2fa_token}
+        alt Попыток > 3
+            API -> Redis : DEL 2fa_pending:{2fa_token}
+            API --> SPA : 401 Unauthorized\n{error: "2FA_MAX_ATTEMPTS"}
+            SPA --> Customer : Слишком много попыток.\nВойдите заново
+        else
+            API --> SPA : 401 Unauthorized\n{error: "INVALID_2FA_CODE"}
+            SPA --> Customer : Неверный код
+        end
+    end
+else Pending 2FA не найден / истёк
+    API --> SPA : 401 Unauthorized
+    SPA --> Customer : Сессия истекла,\nвойдите заново
+end
+
+== Настройка 2FA ==
+Customer -> SPA : Открывает "Безопасность"\nв ЛК, включает 2FA
+SPA -> API : POST /api/v1/auth/2fa/setup
+
+API -> API : Генерация TOTP secret\n(random 32 bytes, base32)
+API -> DB : INSERT/UPDATE user_2fa_secrets\n{secret_encrypted: AES-256(secret),\nis_enabled: false,\nbackup_codes: [10 hashed codes]}
+API --> SPA : 200 OK {secret, qr_code_url,\nbackup_codes (one-time display)}
+SPA --> Customer : Отсканируйте QR-код\nприложением (Google Auth / Authy)\nСохраните резервные коды
+
+Customer -> SPA : Вводит код подтверждения
+SPA -> API : POST /api/v1/auth/2fa/verify\n{code} (confirm setup)
+API -> API : Проверка TOTP-кода
+alt Код верный
+    API -> DB : UPDATE user_2fa_secrets\nSET is_enabled = true
+    API -> DB : INSERT INTO audit_log\n(action: '2fa_enabled')
+    API --> SPA : 200 OK
+    SPA --> Customer : 2FA успешно включена
+else Код неверный
+    API --> SPA : 400 Bad Request
+    SPA --> Customer : Неверный код.\nПопробуйте снова
+end
+
+== Отключение 2FA ==
+Customer -> SPA : Отключает 2FA
+SPA -> API : DELETE /api/v1/auth/2fa\n{password, code}
+API -> API : Проверка пароля + TOTP-кода
+alt Всё верно
+    API -> DB : UPDATE user_2fa_secrets\nSET is_enabled = false
+    API -> DB : INSERT INTO audit_log\n(action: '2fa_disabled')
+    API --> SPA : 200 OK
+    SPA --> Customer : 2FA отключена
+else
+    API --> SPA : 401 Unauthorized
+end
+
+== Merge гостевой корзины при логине ==
+note over API, DB
+  Выполняется автоматически при успешном логине,
+  если в запросе присутствует заголовок X-Cart-Token.
+end note
+
+API -> DB : SELECT cart WHERE session_token = ?\n(гостевая корзина)
+alt Гостевая корзина существует
+    API -> DB : SELECT cart WHERE user_id = ?\n(корзина пользователя)
+    alt У пользователя уже есть корзина
+        API -> DB : BEGIN TRANSACTION
+        loop Для каждого item в гостевой корзине
+            API -> DB : INSERT INTO cart_items (user cart)\nON CONFLICT (cart_id, product_id, variant_id)\nDO UPDATE SET quantity =\nGREATEST(existing.qty, guest.qty)
+        end
+        API -> DB : DELETE FROM cart_items\nWHERE cart_id = guest_cart_id
+        API -> DB : DELETE FROM carts\nWHERE id = guest_cart_id
+        API -> DB : COMMIT
+    else Корзины пользователя нет
+        API -> DB : UPDATE carts\nSET user_id = ?, session_token = NULL\nWHERE session_token = ?
+    end
+end
+
+== Обновление JWT (refresh) ==
+SPA -> API : POST /api/v1/auth/refresh\n{refresh_token}
+API -> DB : SELECT refresh_token\nWHERE token_hash = ?\nAND expires_at > NOW()\nAND revoked_at IS NULL
+DB --> API : valid token
+
+alt Токен валиден
+    API -> DB : UPDATE refresh_tokens\nSET revoked_at = NOW() (ротация)
+    API -> API : Новый access_token + refresh_token
+    API -> DB : INSERT INTO refresh_tokens (новый)
+    API --> SPA : 200 OK {access_token, refresh_token}
+else Токен невалиден / отозван
+    API -> DB : Revoke ALL tokens for user\n(обнаружена кража токена)
+    API --> SPA : 401 Unauthorized
+    SPA --> Customer : Сессия истекла, войдите снова
+end
+
+== Восстановление пароля ==
+Customer -> SPA : Нажимает "Забыли пароль?"\nВводит email, решает CAPTCHA
+SPA -> API : POST /api/v1/auth/forgot-password\n{email, captcha_token}
+API -> Captcha : Верификация CAPTCHA
+Captcha --> API : OK
+
+API -> DB : SELECT user WHERE email = ?
+note right of API
+  Всегда возвращаем 200,
+  чтобы не раскрывать
+  наличие email в системе
+  (timing-safe response)
+end note
+
+alt Пользователь найден
+    API -> API : Генерация токена сброса\n(crypto_random + hash)
+    API -> DB : DELETE FROM password_reset_tokens\nWHERE user_id = ? (старые токены)
+    API -> DB : INSERT INTO password_reset_tokens\n{user_id, token_hash, expires_at: +1h}
+    API ->> Email : [async] Ссылка для сброса пароля
+end
+
+API --> SPA : 200 OK {message: "Если email зарегистрирован,\nписьмо отправлено"}
+SPA --> Customer : Проверьте email
+
+...Покупатель переходит по ссылке из письма...
+
+Customer -> SPA : Вводит новый пароль
+SPA -> API : POST /api/v1/auth/reset-password\n{token, new_password}
+API -> DB : SELECT WHERE token_hash = ?\nAND expires_at > NOW()
+
+alt Токен валиден
+    API -> API : Хеширование нового пароля (argon2id)
+    API -> DB : BEGIN TRANSACTION
+    API -> DB : UPDATE users SET password_hash = ?
+    API -> DB : DELETE FROM password_reset_tokens\nWHERE user_id = ?
+    API -> DB : DELETE FROM refresh_tokens\nWHERE user_id = ? (отзыв всех сессий)
+    API -> DB : INSERT INTO audit_log\n(action: 'password_reset')
+    API -> DB : COMMIT
+    API --> SPA : 200 OK
+    SPA --> Customer : Пароль изменён,\nвойдите с новым паролем
+else Токен невалиден
+    API --> SPA : 400 Bad Request
+    SPA --> Customer : Ссылка недействительна
+end
+
+@enduml

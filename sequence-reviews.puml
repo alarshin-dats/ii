@@ -1,0 +1,159 @@
+@startuml Sequence_Reviews
+title Диаграмма последовательности — Отзывы и рейтинги (CRUD + модерация)
+
+actor       "Покупатель"     as Customer
+actor       "Администратор"  as Admin
+participant "SPA Frontend"   as SPA
+participant "Admin Panel"    as AdminSPA
+participant "API Backend\n(Symfony)" as API
+database    "PostgreSQL"     as DB
+participant "Redis"          as Redis
+participant "MeiliSearch"    as Search
+participant "Async Worker\n(Messenger)" as Worker
+participant "WebSocket\n(Mercure)" as WS
+
+== Просмотр отзывов на товар ==
+Customer -> SPA : Открывает карточку товара
+SPA -> API : GET /api/v1/products/{productId}/reviews\n?page=1&sort=newest
+
+API -> Redis : GET cache:reviews:{productId}:page1
+alt Cache HIT (TTL 5 мин)
+    Redis --> API : cached reviews
+else Cache MISS
+    API -> DB : SELECT reviews + users.name\nWHERE product_id = ?\nAND is_published = true\nORDER BY created_at DESC\nLIMIT 10 OFFSET 0
+    DB --> API : Список отзывов
+    API -> Redis : SET cache:reviews:{productId}:page1\nEX 300
+end
+
+API --> SPA : 200 OK {\n  items: [{id, user_name,\n  rating, title, body,\n  is_verified_purchase,\n  created_at}, ...],\n  pagination,\n  rating_summary: {\n    avg: 4.3, count: 127,\n    distribution: {5: 60, 4: 35, 3: 20, 2: 8, 1: 4}\n  }\n}
+SPA --> Customer : Отзывы:\n— средний рейтинг (4.3 / 5)\n— распределение по звёздам\n— список отзывов
+
+== Создание отзыва ==
+Customer -> SPA : Нажимает "Написать отзыв"
+
+SPA -> API : GET /api/v1/products/{productId}/reviews/can-review
+API -> DB : SELECT review\nWHERE user_id = ? AND product_id = ?
+alt Уже есть отзыв
+    API --> SPA : 200 OK {can_review: false,\nexisting_review_id: "..."}
+    SPA --> Customer : Вы уже оставляли отзыв.\nМожете отредактировать
+else Отзыва нет
+    API -> DB : SELECT order_items\nWHERE order.user_id = ?\nAND product_id = ?\nAND order.status IN ('delivered', 'paid')
+    API --> SPA : 200 OK {can_review: true,\nis_verified_purchase: true/false}
+    SPA --> Customer : Форма отзыва\n(с отметкой "Подтверждённая покупка")
+end
+
+Customer -> SPA : Заполняет отзыв\n(rating: 5, title, body)
+SPA -> API : POST /api/v1/products/{productId}/reviews\n{rating: 5, title: "Отличный товар!",\nbody: "Очень доволен покупкой..."}
+
+API -> API : Валидация:\n— rating ∈ {1..5}\n— title: 3-255 символов\n— body: 10-5000 символов\n— XSS sanitization (HTMLPurifier)
+
+API -> DB : SELECT EXISTS review\nWHERE user_id = ? AND product_id = ?
+alt Дубликат
+    API --> SPA : 409 Conflict\n{error: "REVIEW_ALREADY_EXISTS"}
+else OK
+    API -> DB : SELECT order_items\nWHERE product_id = ?\nAND order.user_id = ?\nAND order.status IN ('delivered', 'paid')
+    API -> API : is_verified_purchase = count > 0
+
+    API -> DB : INSERT INTO reviews\n{user_id, product_id, rating, title, body,\nis_verified_purchase,\nis_moderated: false,\nis_published: false}
+    API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'review')
+
+    API --> SPA : 201 Created {review}
+    SPA --> Customer : Отзыв отправлен!\nОн будет опубликован\nпосле модерации
+end
+
+== Редактирование отзыва ==
+Customer -> SPA : Редактирует свой отзыв
+SPA -> API : PATCH /api/v1/reviews/{reviewId}\n{rating: 4, body: "Обновлённый текст..."}
+
+API -> DB : SELECT review\nWHERE id = ? AND user_id = ?
+alt Отзыв найден и принадлежит пользователю
+    API -> DB : UPDATE reviews\nSET rating = ?, body = ?,\nis_moderated = false,\nis_published = false
+    note right of API
+      При редактировании отзыв
+      снова уходит на модерацию.
+    end note
+    API -> DB : INSERT INTO audit_log\n(action: 'update', entity: 'review')
+    API --> SPA : 200 OK {review}
+    SPA --> Customer : Отзыв обновлён.\nОтправлен на повторную модерацию
+else
+    API --> SPA : 403 Forbidden
+end
+
+== Удаление отзыва ==
+Customer -> SPA : Удаляет свой отзыв
+SPA -> API : DELETE /api/v1/reviews/{reviewId}
+
+API -> DB : SELECT review\nWHERE id = ? AND user_id = ?
+API -> DB : DELETE FROM reviews WHERE id = ?
+
+' Async recalculation
+API ->> Worker : [async] RecalculateRating\n{product_id}
+Worker -> DB : SELECT AVG(rating), COUNT(*)\nFROM reviews\nWHERE product_id = ?\nAND is_published = true
+Worker -> DB : UPDATE products\nSET avg_rating = ?,\nreview_count = ?
+Worker -> Redis : DEL cache:product:{id}\nDEL cache:reviews:{productId}:*
+Worker ->> Search : [async] Обновить индекс\n(avg_rating изменился)
+
+API --> SPA : 204 No Content
+SPA --> Customer : Отзыв удалён
+
+== Модерация отзывов (Администратор) ==
+Admin -> AdminSPA : Открывает список\nотзывов на модерации
+
+AdminSPA -> API : GET /api/v1/admin/reviews\n?is_moderated=false&page=1
+API -> DB : SELECT reviews + users + products\nWHERE is_moderated = false\nORDER BY created_at ASC
+API --> AdminSPA : 200 OK {items, pagination}
+AdminSPA --> Admin : Список отзывов\nна модерации
+
+Admin -> AdminSPA : Просматривает отзыв
+AdminSPA --> Admin : Отображает:\n— текст отзыва\n— рейтинг\n— товар\n— покупатель\n— подтверждённая покупка?
+
+== Одобрение отзыва ==
+Admin -> AdminSPA : Одобряет отзыв
+AdminSPA -> API : PATCH /api/v1/admin/reviews/{reviewId}\n{is_moderated: true, is_published: true}
+
+API -> DB : UPDATE reviews\nSET is_moderated = true,\nis_published = true
+API -> DB : INSERT INTO audit_log\n(action: 'moderate_review',\nchanges: {is_published: true})
+
+' Async: recalculate rating + update search
+API ->> Worker : [async] RecalculateRating\n{product_id}
+Worker -> DB : SELECT AVG(rating), COUNT(*)\nFROM reviews\nWHERE product_id = ?\nAND is_published = true
+Worker -> DB : UPDATE products\nSET avg_rating = ?,\nreview_count = ?
+Worker -> Redis : DEL cache:product:{id}\nDEL cache:reviews:{productId}:*
+Worker ->> Search : [async] Обновить индекс
+
+' Notify customer
+API ->> WS : [push] Notification:\n"Ваш отзыв опубликован"
+API -> DB : INSERT INTO notifications\n{user_id, type: 'review_moderated',\ntitle: 'Отзыв опубликован'}
+
+API --> AdminSPA : 200 OK {review}
+AdminSPA --> Admin : Отзыв опубликован
+
+== Отклонение отзыва ==
+Admin -> AdminSPA : Отклоняет отзыв\n(нарушение правил)
+AdminSPA -> API : PATCH /api/v1/admin/reviews/{reviewId}\n{is_moderated: true, is_published: false,\nmoderation_comment: "Нецензурная лексика"}
+
+API -> DB : UPDATE reviews\nSET is_moderated = true,\nis_published = false
+API -> DB : INSERT INTO audit_log\n(action: 'moderate_review',\nchanges: {is_published: false,\nreason: "Нецензурная лексика"})
+
+API ->> WS : [push] "Ваш отзыв отклонён"
+API -> DB : INSERT INTO notifications\n{type: 'review_moderated',\ntitle: 'Отзыв отклонён',\ndata: {reason: "Нецензурная лексика"}}
+
+API --> AdminSPA : 200 OK {review}
+AdminSPA --> Admin : Отзыв отклонён
+
+== Удаление отзыва администратором ==
+Admin -> AdminSPA : Удаляет отзыв
+AdminSPA -> API : DELETE /api/v1/admin/reviews/{reviewId}
+
+API -> DB : SELECT review WHERE id = ?
+API -> DB : DELETE FROM reviews WHERE id = ?
+API -> DB : INSERT INTO audit_log\n(action: 'delete', entity: 'review',\nactor_role: 'admin')
+
+API ->> Worker : [async] RecalculateRating
+API ->> WS : [push] "Ваш отзыв удалён администратором"
+API -> DB : INSERT INTO notifications
+
+API --> AdminSPA : 204 No Content
+AdminSPA --> Admin : Отзыв удалён
+
+@enduml

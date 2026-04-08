@@ -1,0 +1,56 @@
+@startuml Deployment_Diagram
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+
+title Архитектура развёртывания — масштабирование и безопасность
+
+node "CDN / CloudFlare" as cdn {
+    rectangle "WAF\nDDoS Protection\nGeo-blocking" as waf
+    rectangle "Static Assets\nJS/CSS/Images/PDF" as static
+}
+
+node "Load Balancer" as lb
+
+node "App Cluster (Kubernetes / Docker Swarm)" as cluster {
+    node "Nginx Pod (x2)" as nginx {
+        rectangle "TLS Termination\nRate Limiting\nCORS\nSecurity Headers\nWebSocket Proxy" as nginx_r
+    }
+
+    node "PHP-FPM Pod (x3, HPA)" as php {
+        rectangle "Symfony 7\nAPI Platform\nJWT Auth (lexik) + 2FA (TOTP)\nDoctrine ORM\nSymfony Validator\nSymfony Security\n(Voters, Firewalls)\nDomain Events" as app
+    }
+
+    node "Messenger Worker (x2)" as worker {
+        rectangle "Email dispatch\nGDPR export/delete\nStats recalculation\nSearch index sync\nPDF invoice generation\nRating recalculation\nPush notifications" as worker_r
+    }
+
+    node "WebSocket Server (x2)" as ws_node {
+        rectangle "Mercure Hub /\nCentrifugo\nReal-time push\nSSE fallback" as ws_r
+    }
+}
+
+node "Data Layer" as data {
+    database "PostgreSQL 16\n(Primary)" as pg_primary
+    database "PostgreSQL 16\n(Read Replica)" as pg_replica
+    database "Redis 7\n(Cluster)" as redis
+    database "MeiliSearch /\nElasticsearch" as search
+    storage "S3 / MinIO\nObject Storage" as s3
+}
+
+cdn --> lb : HTTPS
+lb --> nginx : HTTP
+nginx --> php : FastCGI
+nginx --> ws_node : "WebSocket / SSE"
+php --> pg_primary : "Write (TCP)"
+php --> pg_replica : "Read (TCP)"
+php --> redis : "Cache / Sessions / Queue"
+php --> search : "Search queries (HTTP)"
+php --> ws_node : "Publish events (HTTP)"
+php --> s3 : "Images / PDFs (S3 API)"
+worker --> pg_primary : "Read/Write"
+worker --> redis : "Consume messages"
+worker --> search : "Index sync"
+worker --> ws_node : "Push notifications"
+
+@enduml

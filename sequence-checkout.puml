@@ -1,0 +1,282 @@
+@startuml Sequence_Checkout
+title Диаграмма последовательности — Оформление заказа (гостевая корзина, купоны, доставка, webhook)
+
+actor       "Покупатель"     as Customer
+participant "SPA Frontend"   as SPA
+participant "API Backend\n(Symfony)" as API
+participant "Redis"          as Redis
+database    "PostgreSQL"     as DB
+participant "MeiliSearch"    as Search
+participant "Платёжный шлюз" as PG
+participant "Email\n(async)" as Email
+participant "WebSocket\n(Mercure)" as WS
+
+== Просмотр каталога (с кешем) ==
+Customer -> SPA : Открывает каталог
+SPA -> API : GET /api/v1/products?page=1&limit=20
+API -> Redis : GET cache:products:page1:limit20
+alt Cache HIT
+    Redis --> API : cached data
+else Cache MISS
+    API -> DB : SELECT products\n(+ JOIN categories, product_images)\n+ avg_rating, review_count\nORDER BY created_at DESC\nLIMIT 20 OFFSET 0
+    DB --> API : Список товаров
+    API -> Redis : SET cache:products:page1:limit20\nEX 300 (TTL 5 мин)
+end
+API --> SPA : 200 OK {items, pagination}
+SPA --> Customer : Отображает каталог\n(с рейтингами и ценами вариантов)
+
+== Просмотр карточки товара ==
+Customer -> SPA : Выбирает товар
+SPA -> API : GET /api/v1/products/{id}
+API -> Redis : GET cache:product:{id}
+alt Cache HIT
+    Redis --> API : cached product
+else Cache MISS
+    API -> DB : SELECT product\n+ product_variants\n+ product_images\n+ reviews (last 5)\nWHERE id = ?
+    DB --> API : Данные товара
+    API -> Redis : SET cache:product:{id} EX 300
+end
+API --> SPA : 200 OK {product, variants,\nimages, recent_reviews}
+SPA --> Customer : Карточка товара:\nгалерея, варианты (размер/цвет),\nцена, рейтинг, отзывы
+
+== Гостевая корзина (неавторизованный пользователь) ==
+note over SPA, API
+  Неавторизованный покупатель может добавлять товары в корзину.
+  SPA хранит session_token в localStorage и передаёт
+  в заголовке X-Cart-Token при каждом запросе.
+end note
+
+Customer -> SPA : Нажимает "В корзину"\n(без авторизации)
+SPA -> API : POST /api/v1/cart/items\n{product_id, variant_id, quantity: 1}\nHeader: X-Cart-Token: {session_token | null}
+
+alt X-Cart-Token = null (первое добавление)
+    API -> API : Генерация session_token\n(crypto_random_string)
+    API -> DB : INSERT INTO carts\n{session_token, user_id: NULL}
+else X-Cart-Token присутствует
+    API -> DB : SELECT cart\nWHERE session_token = ?
+end
+
+API -> DB : SELECT product + variant\nWHERE id = ? AND is_active = true
+API -> API : Проверка: variant.stock >= quantity?
+alt Товар в наличии
+    API -> DB : INSERT INTO cart_items\n{cart_id, product_id, variant_id, quantity}\nON CONFLICT (cart_id, product_id, variant_id)\nDO UPDATE SET quantity = quantity + 1
+    API --> SPA : 201 Created {cart_item,\nsession_token (если новый)}
+    SPA -> SPA : Сохранить session_token\nв localStorage
+    SPA --> Customer : Товар добавлен
+else Товара нет на складе
+    API --> SPA : 409 Conflict\n{error: "INSUFFICIENT_STOCK"}
+    SPA --> Customer : Товара нет в наличии
+end
+
+== Добавление в корзину (авторизованный) ==
+Customer -> SPA : Нажимает "В корзину"
+SPA -> API : POST /api/v1/cart/items\n{product_id, variant_id, quantity: 1}\nHeader: Authorization: Bearer {jwt}
+
+API -> DB : SELECT cart WHERE user_id = ?
+alt Корзина не существует
+    API -> DB : INSERT INTO carts {user_id}
+end
+API -> DB : SELECT product + variant\nWHERE id = ? AND is_active = true
+API -> API : Проверка stock
+API -> DB : INSERT INTO cart_items\nON CONFLICT DO UPDATE SET quantity += 1
+API --> SPA : 201 Created {cart_item}
+SPA --> Customer : Товар добавлен
+
+== Применение купона ==
+Customer -> SPA : Вводит промо-код
+SPA -> API : POST /api/v1/cart/apply-coupon\n{code: "SPRING2025"}
+
+API -> DB : SELECT coupon WHERE code = ?\nAND is_active = true\nAND valid_from <= NOW()\nAND valid_until >= NOW()
+
+alt Купон найден
+    API -> API : Проверка: max_uses не исчерпан?
+    API -> DB : SELECT COUNT(*) FROM coupon_usages\nWHERE coupon_id = ? AND user_id = ?
+    API -> API : Проверка: max_uses_per_user не исчерпан?
+    API -> DB : SELECT SUM(price * quantity)\nFROM cart_items + products
+    API -> API : Проверка: min_order_amount соблюдён?
+
+    alt Все проверки пройдены
+        API -> API : Расчёт скидки:\npercent → amount * value / 100\n(cap: max_discount)\nfixed_amount → value\nfree_shipping → shipping = 0
+        API --> SPA : 200 OK {coupon, discount_amount,\nnew_total}
+        SPA --> Customer : Купон применён!\nСкидка: -{discount}
+    else Не соответствует условиям
+        API --> SPA : 422 Unprocessable Entity\n{error: "COUPON_MIN_ORDER_NOT_MET"}
+        SPA --> Customer : Минимальная сумма заказа\nне достигнута
+    end
+else Купон не найден / истёк
+    API --> SPA : 404 Not Found\n{error: "INVALID_COUPON"}
+    SPA --> Customer : Промо-код недействителен
+end
+
+== Удаление купона ==
+Customer -> SPA : Убирает промо-код
+SPA -> API : DELETE /api/v1/cart/coupon
+API --> SPA : 200 OK {cart без скидки}
+
+== Оформление заказа ==
+Customer -> SPA : Переходит к оформлению
+
+SPA -> API : GET /api/v1/cart
+API -> DB : SELECT cart + cart_items\n+ JOIN products + variants\n(актуальные цены)
+API --> SPA : 200 OK {cart, applied_coupon}
+
+SPA -> API : GET /api/v1/users/me/addresses
+API --> SPA : 200 OK [addresses]
+
+SPA -> API : GET /api/v1/users/me/payment-methods
+API --> SPA : 200 OK [payment_methods]
+
+SPA -> API : GET /api/v1/shipping-methods
+API -> DB : SELECT shipping_methods\nWHERE is_active = true\nORDER BY sort_order
+API --> SPA : 200 OK [shipping_methods]
+
+SPA --> Customer : Отображает:\n— состав корзины (с вариантами)\n— применённый купон и скидка\n— выбор адреса\n— выбор способа доставки\n— выбор оплаты / сохранённые карты
+
+Customer -> SPA : Выбирает адрес, доставку,\nнажимает "Оформить заказ"
+SPA -> API : POST /api/v1/orders\n{address_id, shipping_method_id,\ncoupon_code (если применён)}
+
+API -> DB : BEGIN TRANSACTION
+API -> DB : SELECT cart_items + products + variants\nFOR UPDATE (pessimistic lock)
+API -> API : Проверка: все товары в наличии?\nПересчёт total по актуальным ценам
+
+alt Всё в наличии
+    ' Расчёт стоимости
+    API -> DB : SELECT shipping_method\nWHERE id = ?
+    API -> API : subtotal = SUM(item.price * qty)\ndiscount = расчёт купона\nshipping = shipping_method.price\n(free_shipping купон → 0)\ntotal = subtotal - discount + shipping
+
+    ' Валидация купона повторно
+    opt Купон применён
+        API -> DB : Повторная проверка купона\n(race condition protection)
+    end
+
+    API -> DB : SELECT address WHERE id = ?
+    API -> DB : INSERT INTO orders\n{address_snapshot, status: 'pending',\ntotal_amount, discount_amount,\nshipping_amount, coupon_id,\nshipping_method_id}
+    API -> DB : INSERT INTO order_items\n(product_name, variant_name,\nprice_at_purchase, variant_id)
+    API -> DB : UPDATE products / variants\nSET stock = stock - quantity
+    API -> DB : DELETE FROM cart_items
+
+    opt Купон применён
+        API -> DB : INSERT INTO coupon_usages\n{coupon_id, user_id, order_id, discount_amount}
+        API -> DB : UPDATE coupons\nSET used_count = used_count + 1
+    end
+
+    API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'order')
+    API -> DB : COMMIT
+
+    ' Sync search index (stock changed)
+    API ->> Search : [async] Обновить индекс\n(stock изменился)
+
+    API --> SPA : 201 Created {order}
+    SPA --> Customer : Заказ создан → переход к оплате
+else Недостаточно товара
+    API -> DB : ROLLBACK
+    API --> SPA : 409 Conflict\n{error: "STOCK_CHANGED",\nunavailable_items: [...]}
+    SPA --> Customer : Некоторые товары закончились
+end
+
+== Оплата ==
+Customer -> SPA : Выбирает сохранённую карту\nили вводит новую
+SPA -> API : POST /api/v1/payments\n{order_id, saved_payment_method_id,\nidempotency_key}\nИЛИ {order_id, card_token,\nsave_card: true, idempotency_key}
+
+API -> DB : SELECT order WHERE id = ?\nAND user_id = ? AND status = 'pending'
+
+' Idempotency check
+API -> DB : SELECT payment\nWHERE idempotency_key = ?
+alt Duplicate request
+    API --> SPA : 200 OK {existing payment}
+else New payment
+
+    API -> DB : INSERT INTO payments\n{status: 'pending', idempotency_key}
+
+    alt Используется сохранённая карта
+        API -> DB : SELECT saved_payment_methods\nWHERE id = ? AND user_id = ?
+        API -> API : Расшифровать gateway_token
+        API -> PG : POST /charge\n{amount, gateway_token}
+    else Новая карта
+        API -> PG : POST /charge\n{amount, card_token}
+    end
+
+    alt Оплата успешна (синхронный ответ)
+        PG --> API : {transaction_id, status: "success",\ncard_last4, card_brand}
+        API -> DB : BEGIN TRANSACTION
+        API -> DB : UPDATE payments\nSET status = 'completed',\ngateway_transaction_id = ?
+        API -> DB : UPDATE orders SET status = 'paid'
+
+        opt save_card = true И новая карта
+            API -> DB : INSERT INTO saved_payment_methods\n{card_last4, card_brand,\ngateway_token: encrypted}
+        end
+
+        API -> DB : INSERT INTO audit_log\n(action: 'payment_completed')
+        API -> DB : COMMIT
+
+        ' Notifications
+        API ->> Email : [async] Подтверждение заказа
+        API ->> WS : [push] Notification:\n"Заказ #{id} оплачен"
+        API -> DB : INSERT INTO notifications\n{type: 'order_status', title: 'Заказ оплачен'}
+
+        API --> SPA : 200 OK {payment}
+        SPA --> Customer : Оплата прошла!\nПодтверждение на email
+
+    else Оплата отклонена
+        PG --> API : {status: "failed", reason}
+        API -> DB : UPDATE payments\nSET status = 'failed'
+        API -> DB : INSERT INTO audit_log\n(action: 'payment_failed')
+        API --> SPA : 402 Payment Required\n{error: reason}
+        SPA --> Customer : Оплата отклонена.\nПопробуйте другую карту
+
+    else Оплата в обработке (async)
+        PG --> API : {transaction_id, status: "pending"}
+        API -> DB : UPDATE payments\nSET status = 'pending',\ngateway_transaction_id = ?
+        API --> SPA : 202 Accepted\n{payment, status: "processing"}
+        SPA --> Customer : Оплата обрабатывается.\nМы сообщим о результате
+    end
+end
+
+== Webhook: асинхронное подтверждение оплаты ==
+note over PG, API
+  Платёжный шлюз отправляет webhook
+  при изменении статуса платежа.
+  HMAC-SHA256 подпись в заголовке
+  X-Webhook-Signature.
+end note
+
+PG -> API : POST /api/v1/webhooks/payment\n{transaction_id, status, amount}\nHeader: X-Webhook-Signature: HMAC(body, secret)
+
+API -> API : Верификация HMAC-подписи\n(timing-safe comparison)
+
+alt Подпись валидна
+    API -> DB : SELECT payment\nWHERE gateway_transaction_id = ?
+
+    alt status = "success"
+        API -> DB : BEGIN TRANSACTION
+        API -> DB : UPDATE payments\nSET status = 'completed',\nwebhook_received_at = NOW()
+        API -> DB : UPDATE orders\nSET status = 'paid'
+        API -> DB : INSERT INTO audit_log\n(action: 'payment_webhook_confirmed')
+        API -> DB : COMMIT
+
+        API ->> Email : [async] Подтверждение заказа
+        API ->> WS : [push] Notification:\n"Оплата подтверждена"
+        API -> DB : INSERT INTO notifications\n{type: 'order_status'}
+
+    else status = "failed"
+        API -> DB : UPDATE payments\nSET status = 'failed',\nwebhook_received_at = NOW()
+        API -> DB : UPDATE products / variants\nSET stock = stock + quantity\n(возврат резерва)
+        API ->> WS : [push] "Оплата не прошла"
+    end
+
+    API --> PG : 200 OK
+
+else Подпись невалидна
+    API -> DB : INSERT INTO audit_log\n(action: 'webhook_signature_invalid',\nip_address)
+    API --> PG : 401 Unauthorized
+end
+
+== Скачивание инвойса ==
+Customer -> SPA : Нажимает "Скачать чек"
+SPA -> API : GET /api/v1/orders/{orderId}/invoice
+API -> DB : SELECT order + order_items + payment\nWHERE id = ? AND user_id = ?
+API -> API : Генерация PDF\n(DomPDF / wkhtmltopdf)\nили загрузка из CDN (если cached)
+API --> SPA : 200 OK (application/pdf)
+SPA --> Customer : PDF-инвойс скачан
+
+@enduml

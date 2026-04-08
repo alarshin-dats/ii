@@ -1,0 +1,69 @@
+@startuml C4_L2_Container
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+
+title Container Diagram — Интернет-магазин (L2)
+
+Person(customer, "Покупатель", "Пользователь магазина")
+Person(admin, "Администратор", "Управление магазином")
+
+System_Boundary(eshop, "Интернет-магазин") {
+
+    Container(nginx, "Reverse Proxy / WAF", "Nginx", "TLS-терминация, rate limiting, CORS, защита от DDoS, статическая раздача, маршрутизация запросов")
+
+    Container(spa, "SPA Frontend (Покупатель)", "React / TypeScript", "Каталог, корзина, оформление заказа, ЛК: история заказов, адреса, карты, вишлист, отзывы, уведомления, GDPR")
+
+    Container(admin_spa, "Admin Panel", "React / TypeScript", "Управление товарами, вариантами, заказами, возвратами, купонами, модерация отзывов, управление пользователями, статистика")
+
+    Container(api, "API Backend", "PHP 8.3 / Symfony 7 / API Platform", "REST API: аутентификация (JWT + OAuth + 2FA), каталог, варианты, корзина (вкл. гостевую), заказы, платежи, возвраты (вкл. частичные), отзывы, вишлист, купоны, уведомления, поиск, вебхуки, GDPR. Doctrine ORM, Symfony Security, Symfony Messenger, Domain Events")
+
+    ContainerDb(db, "Основная БД", "PostgreSQL 16", "28 таблиц: пользователи, товары, варианты, изображения, заказы, платежи, возвраты, отзывы, вишлист, купоны, уведомления, доставка, 2FA, аудит-лог, GDPR. Шифрование PII at-rest (pgcrypto)")
+
+    ContainerDb(redis, "Кеш / Сессии", "Redis 7", "Кеш каталога и категорий, хранение сессий и гостевых корзин, rate limiting, brute-force counters, очередь задач (Messenger transport)")
+
+    Container(search, "Поисковый движок", "MeiliSearch / Elasticsearch", "Полнотекстовый поиск товаров, автодополнение, фасетная фильтрация (категория, цена, рейтинг, бренд). Синхронизация через Messenger events")
+
+    Container(ws, "WebSocket-сервер", "Mercure Hub / Centrifugo", "Real-time push-уведомления: статус заказа, модерация отзывов, промо-акции. SSE fallback для старых браузеров")
+
+    Container(messenger, "Async Worker", "PHP / Symfony Messenger", "Асинхронная обработка: email, push-уведомления, пересчёт рейтингов, синхронизация поискового индекса, GDPR export/deletion, генерация PDF-инвойсов, domain events")
+
+    Container(cdn, "CDN / Object Storage", "S3-compatible / CloudFlare", "Статические ассеты (JS/CSS), изображения товаров (галереи), PDF-инвойсы, экспорт данных GDPR")
+}
+
+System_Ext(email_system, "Email-сервис", "Транзакционные письма (подтверждение email, заказы, возвраты, промо)")
+System_Ext(payment_gateway, "Платёжный шлюз", "Процессинг платежей, вебхуки (HMAC-подпись)")
+System_Ext(oauth_provider, "OAuth-провайдеры", "Google, VK, Yandex")
+System_Ext(captcha_service, "CAPTCHA-сервис", "reCAPTCHA / hCaptcha")
+
+' === Customer flow ===
+Rel(customer, nginx, "HTTPS-запросы", "HTTPS")
+Rel(admin, nginx, "HTTPS-запросы", "HTTPS")
+Rel(nginx, spa, "Статика SPA", "HTTP")
+Rel(nginx, admin_spa, "Статика Admin", "HTTP")
+Rel(nginx, api, "Проксирует API-запросы", "HTTP / FastCGI")
+Rel(nginx, ws, "Проксирует WebSocket", "WS / WSS")
+
+' === Internal ===
+Rel(spa, api, "REST API вызовы", "HTTPS / JSON")
+Rel(spa, ws, "Real-time уведомления", "WebSocket / SSE")
+Rel(admin_spa, api, "REST API вызовы (admin scope)", "HTTPS / JSON")
+Rel(admin_spa, ws, "Real-time уведомления", "WebSocket / SSE")
+Rel(api, db, "Doctrine ORM", "TCP / SQL")
+Rel(api, redis, "Кеш, сессии, rate limits", "TCP")
+Rel(api, search, "Поиск, автодополнение", "HTTP / REST")
+Rel(api, messenger, "Dispatch async messages", "Redis transport")
+Rel(api, ws, "Publish events", "HTTP / Mercure")
+Rel(messenger, db, "Чтение/запись данных", "TCP / SQL")
+Rel(messenger, search, "Синхронизация индекса", "HTTP / REST")
+Rel(messenger, ws, "Push-уведомления", "HTTP / Mercure")
+Rel(api, cdn, "Загрузка изображений", "HTTPS / S3 API")
+
+' === External ===
+Rel(messenger, email_system, "Отправка email (async)", "SMTP / API")
+Rel(api, payment_gateway, "Платежи и возвраты", "HTTPS / API")
+Rel(payment_gateway, api, "Webhook-уведомления", "HTTPS / HMAC")
+Rel(api, oauth_provider, "OAuth 2.0 + PKCE", "HTTPS")
+Rel(api, captcha_service, "Верификация CAPTCHA-токена", "HTTPS")
+
+@enduml

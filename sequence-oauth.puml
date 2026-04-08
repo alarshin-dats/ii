@@ -1,0 +1,87 @@
+@startuml Sequence_OAuth
+title Диаграмма последовательности — OAuth 2.0 (социальная авторизация)
+
+actor       "Покупатель"      as Customer
+participant "SPA Frontend"    as SPA
+participant "API Backend\n(Symfony)" as API
+database    "PostgreSQL"      as DB
+participant "OAuth-провайдер\n(Google/VK/Yandex)" as OAuth
+
+== Шаг 1: Инициация OAuth ==
+Customer -> SPA : Нажимает "Войти через Google"
+SPA -> API : GET /api/v1/auth/oauth/{provider}/url
+API -> API : Генерация state (CSRF protection)\nи code_verifier (PKCE S256)
+API -> API : Сохранить state + code_verifier\nв серверную сессию (Redis, TTL 10 мин)
+API --> SPA : 200 OK {authorization_url}
+SPA -> Customer : Redirect на OAuth-провайдер
+
+== Шаг 2: Авторизация у провайдера ==
+Customer -> OAuth : Ввод учётных данных\nи подтверждение доступа
+OAuth --> Customer : Redirect на callback URL\n/api/v1/auth/oauth/{provider}/callback\n?code=XXX&state=YYY
+
+== Шаг 3: Обмен code на token ==
+Customer -> SPA : Redirect с code и state
+SPA -> API : GET /api/v1/auth/oauth/{provider}/callback\n?code=XXX&state=YYY
+
+API -> API : Проверить state (CSRF)\nсовпадает с сохранённым
+
+alt State невалиден
+    API --> SPA : 400 Bad Request {error: "invalid_state"}
+    SPA --> Customer : Ошибка авторизации
+else State валиден
+    API -> OAuth : POST /token\n{code, client_secret, code_verifier}
+    OAuth --> API : {access_token, id_token}
+
+    API -> OAuth : GET /userinfo\n(Authorization: Bearer access_token)
+    OAuth --> API : {sub, email, name, picture}
+
+    == Шаг 4: Поиск или создание пользователя ==
+    API -> DB : SELECT social_account\nWHERE provider = ? AND provider_user_id = ?
+    DB --> API : result
+
+    alt Аккаунт найден (повторный вход)
+        API -> DB : SELECT user WHERE id = social_account.user_id
+        API -> DB : UPDATE users SET last_login_at = NOW()
+        API -> DB : INSERT INTO audit_log (action: 'login_oauth')
+
+    else Аккаунт не найден — проверяем email
+        API -> DB : SELECT user WHERE email = ?
+
+        alt Пользователь с таким email существует
+            note right of API
+                Привязываем OAuth-аккаунт
+                к существующему пользователю
+                (только если email подтверждён
+                провайдером)
+            end note
+            API -> DB : INSERT INTO social_accounts\n{user_id, provider, provider_user_id}
+            API -> DB : INSERT INTO audit_log\n(action: 'link_oauth')
+
+        else Новый пользователь
+            API -> DB : BEGIN TRANSACTION
+            API -> DB : INSERT INTO users\n{email, name, password_hash: NULL,\nrole: 'customer', gdpr_consent: false}
+            API -> DB : INSERT INTO social_accounts\n{user_id, provider, provider_user_id}
+            API -> DB : INSERT INTO audit_log\n(action: 'register_oauth')
+            API -> DB : COMMIT
+
+            note right of API
+                При первом входе через OAuth
+                gdpr_consent = false.
+                SPA покажет форму согласия
+                с Privacy Policy.
+            end note
+        end
+    end
+
+    API -> API : Генерация JWT + refresh_token
+    API -> DB : INSERT INTO refresh_tokens
+    API --> SPA : 200 OK {user, access_token,\nrefresh_token, is_new_user}
+
+    alt is_new_user = true
+        SPA --> Customer : Добро пожаловать!\nПожалуйста, подтвердите\nсогласие с Privacy Policy
+    else
+        SPA --> Customer : Вы вошли в систему
+    end
+end
+
+@enduml

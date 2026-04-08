@@ -1,0 +1,157 @@
+@startuml Sequence_Refund
+title Диаграмма последовательности — Возврат заказа (полный и частичный)
+
+actor       "Покупатель"     as Customer
+actor       "Администратор"  as Admin
+participant "SPA Frontend"   as SPA
+participant "Admin Panel"    as AdminSPA
+participant "API Backend\n(Symfony)" as API
+database    "PostgreSQL"     as DB
+participant "Платёжный шлюз" as PG
+participant "Email\n(async)" as Email
+participant "WebSocket\n(Mercure)" as WS
+
+== Покупатель запрашивает полный возврат ==
+Customer -> SPA : Открывает заказ в ЛК,\nнажимает "Запросить возврат"
+SPA -> API : POST /api/v1/orders/{orderId}/refunds\n{type: "full",\nreason: "Товар не соответствует описанию"}
+
+API -> DB : SELECT order + order_items\nWHERE id = ? AND user_id = ?\nAND status IN ('paid', 'delivered')
+
+alt Заказ найден и возврат допустим
+    API -> API : Проверка: срок возврата\nне истёк (14 дней по GDPR/ЗоЗПП)
+    API -> DB : INSERT INTO refunds\n{order_id, payment_id, type: 'full',\namount: order.total_amount,\nstatus: 'requested',\ncreated_by_user_id}
+    API -> DB : UPDATE orders\nSET status = 'return_requested'
+    API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'refund')
+    API ->> Email : [async] Уведомление администратору\nо новом запросе на возврат
+    API ->> Email : [async] Покупателю:\n"Ваш запрос на возврат принят"
+    API ->> WS : [push] Notification: refund_status
+    API -> DB : INSERT INTO notifications\n{type: 'refund_status',\ntitle: 'Запрос на возврат принят'}
+    API --> SPA : 201 Created {refund}
+    SPA --> Customer : Запрос на возврат отправлен
+else Заказ не найден / возврат невозможен
+    API --> SPA : 400 Bad Request\n{error: "REFUND_NOT_ALLOWED"}
+    SPA --> Customer : Возврат для данного\nзаказа невозможен
+end
+
+== Покупатель запрашивает частичный возврат ==
+Customer -> SPA : Открывает заказ,\nвыбирает позиции для возврата
+SPA --> Customer : Отображает список позиций\nс чекбоксами и полем количества
+
+Customer -> SPA : Отмечает 2 из 4 позиций,\nуказывает количество
+SPA -> API : POST /api/v1/orders/{orderId}/refunds\n{type: "partial",\nreason: "Часть товаров бракованная",\nitems: [\n  {order_item_id: "...", quantity: 1},\n  {order_item_id: "...", quantity: 2}\n]}
+
+API -> DB : SELECT order + order_items\nWHERE id = ? AND user_id = ?
+API -> API : Валидация:\n— заказ в допустимом статусе\n— каждый order_item_id принадлежит заказу\n— quantity ≤ order_item.quantity\n— не было предыдущего возврата\n  по тем же позициям
+
+alt Валидация пройдена
+    API -> API : Расчёт суммы возврата:\namount = SUM(item.quantity × price_at_purchase)
+    API -> DB : BEGIN TRANSACTION
+    API -> DB : INSERT INTO refunds\n{type: 'partial', amount,\nstatus: 'requested'}
+    loop Для каждой позиции
+        API -> DB : INSERT INTO refund_items\n{refund_id, order_item_id,\nquantity, amount}
+    end
+    API -> DB : UPDATE orders\nSET status = 'return_requested'
+    API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'refund',\nchanges: {type: 'partial', items_count: 2})
+    API -> DB : COMMIT
+
+    API ->> Email : [async] Уведомления
+    API ->> WS : [push] Notification
+    API -> DB : INSERT INTO notifications
+    API --> SPA : 201 Created {refund, refund_items}
+    SPA --> Customer : Запрос на частичный возврат\nотправлен
+else Валидация не пройдена
+    API --> SPA : 422 Unprocessable Entity\n{errors: [...]}
+    SPA --> Customer : Ошибка в запросе
+end
+
+== Администратор рассматривает возврат ==
+Admin -> AdminSPA : Открывает список\nзапросов на возврат
+AdminSPA -> API : GET /api/v1/admin/refunds\n?status=requested
+API -> DB : SELECT refunds + orders + users\nWHERE status = 'requested'\nORDER BY requested_at ASC
+API --> AdminSPA : 200 OK {refunds}
+AdminSPA --> Admin : Список запросов
+
+Admin -> AdminSPA : Открывает детали возврата
+AdminSPA -> API : GET /api/v1/admin/refunds/{refundId}
+API -> DB : SELECT refund + refund_items\n+ order + order_items + payment + user
+API --> AdminSPA : 200 OK {refund_details}
+AdminSPA --> Admin : Детали возврата:\n— тип (полный / частичный)\n— причина покупателя\n— позиции для возврата (если partial)\n— сумма возврата\n— данные платежа
+
+== Вариант A: Одобрение полного возврата ==
+Admin -> AdminSPA : Одобряет возврат
+AdminSPA -> API : PATCH /api/v1/admin/refunds/{refundId}\n{status: 'approved',\nadmin_comment: "Возврат одобрен"}
+
+API -> DB : SELECT refund WHERE id = ?\nAND status = 'requested'
+API -> DB : UPDATE refunds\nSET status = 'approved',\nprocessed_by_admin_id = ?,\nprocessed_at = NOW()
+
+' Автоматический возврат средств
+API -> DB : SELECT payment WHERE id = refund.payment_id
+API -> PG : POST /refund\n{transaction_id, amount: refund.amount}
+PG --> API : {refund_id, status: "success"}
+
+API -> DB : BEGIN TRANSACTION
+API -> DB : UPDATE refunds\nSET status = 'completed',\ngateway_refund_id = ?
+API -> DB : UPDATE payments\nSET status = 'refunded'
+API -> DB : UPDATE orders\nSET status = 'returned'
+API -> DB : UPDATE products / variants\nSET stock = stock + quantity\n(возврат всех товаров на склад)
+API -> DB : INSERT INTO audit_log\n(action: 'refund_completed',\nactor_role: 'admin')
+API -> DB : COMMIT
+
+API ->> Email : [async] Покупателю:\n"Возврат одобрен, средства\nбудут возвращены в течение\n5-10 рабочих дней"
+API ->> WS : [push] {type: 'refund_status'}
+API -> DB : INSERT INTO notifications
+API --> AdminSPA : 200 OK {refund}
+AdminSPA --> Admin : Возврат завершён
+
+== Вариант B: Одобрение частичного возврата ==
+Admin -> AdminSPA : Одобряет частичный возврат\n(может скорректировать сумму)
+AdminSPA -> API : PATCH /api/v1/admin/refunds/{refundId}\n{status: 'approved',\nadmin_comment: "Частичный возврат одобрен"}
+
+API -> DB : SELECT refund + refund_items\nWHERE id = ? AND status = 'requested'\nAND type = 'partial'
+
+' Частичный возврат через шлюз
+API -> DB : SELECT payment\nWHERE id = refund.payment_id
+API -> PG : POST /refund\n{transaction_id,\namount: refund.amount (частичная сумма)}
+PG --> API : {refund_id, status: "success"}
+
+API -> DB : BEGIN TRANSACTION
+API -> DB : UPDATE refunds\nSET status = 'completed',\ngateway_refund_id = ?
+API -> DB : UPDATE payments\nSET status = 'partially_refunded'
+note right of API
+  Статус заказа НЕ меняется
+  на 'returned' при частичном
+  возврате — заказ остаётся
+  'delivered'. Только при полном
+  возврате всех позиций →
+  'returned'.
+end note
+
+' Возврат на склад только по позициям из refund_items
+loop Для каждого refund_item
+    API -> DB : UPDATE products / variants\nSET stock = stock + refund_item.quantity
+end
+
+API -> DB : INSERT INTO audit_log\n(action: 'partial_refund_completed')
+API -> DB : COMMIT
+
+API ->> Email : [async] "Частичный возврат\n{amount} ₽ одобрен"
+API ->> WS : [push] Notification
+API -> DB : INSERT INTO notifications
+API --> AdminSPA : 200 OK {refund}
+AdminSPA --> Admin : Частичный возврат завершён
+
+== Вариант C: Отклонение возврата ==
+Admin -> AdminSPA : Отклоняет возврат
+AdminSPA -> API : PATCH /api/v1/admin/refunds/{refundId}\n{status: 'rejected',\nadmin_comment: "Причина не обоснована"}
+
+API -> DB : UPDATE refunds\nSET status = 'rejected',\nprocessed_by_admin_id = ?,\nprocessed_at = NOW()
+API -> DB : UPDATE orders\nSET status = 'delivered' (возврат статуса)
+API -> DB : INSERT INTO audit_log\n(action: 'refund_rejected')
+
+API ->> Email : [async] Покупателю:\n"Запрос на возврат отклонён.\nПричина: ..."
+API ->> WS : [push] Notification: refund_rejected
+API -> DB : INSERT INTO notifications\n{type: 'refund_status',\ntitle: 'Возврат отклонён'}
+API --> AdminSPA : 200 OK {refund}
+AdminSPA --> Admin : Возврат отклонён
+
+@enduml

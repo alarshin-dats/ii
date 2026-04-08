@@ -1,0 +1,4450 @@
+openapi: 3.0.3
+info:
+  title: Интернет-магазин API
+  description: |
+    REST API интернет-магазина на PHP/Symfony (Amazon-level).
+
+    **Стек**: PHP 8.3, Symfony 7, API Platform, Doctrine ORM, PostgreSQL 16, Redis 7, MeiliSearch.
+
+    **Аутентификация**: JWT (access_token 15 мин + refresh_token 30 дней) + опциональная 2FA (TOTP).
+    Все защищённые эндпоинты требуют заголовок `Authorization: Bearer <access_token>`.
+    Гостевая корзина — через заголовок `X-Cart-Token`.
+
+    **Админские эндпоинты** (`/admin/*`) требуют роль `admin` или `super_admin`.
+
+    **CAPTCHA**: Формы регистрации, логина и восстановления пароля защищены reCAPTCHA/hCaptcha.
+
+    **GDPR**: Персональные данные обрабатываются в соответствии с GDPR. Пользователи могут
+    экспортировать и удалить свои данные через `/gdpr/*` эндпоинты.
+
+    **Rate Limiting**: 100 req/min для публичных, 60 req/min для auth, 30 req/min для admin.
+
+    **Webhooks**: Платёжный шлюз отправляет webhook-уведомления с HMAC-SHA256 подписью.
+
+    **Real-time**: Уведомления доставляются через WebSocket (Mercure Hub) / SSE.
+  version: 3.0.0
+  contact:
+    name: E-Shop Team
+
+servers:
+  - url: https://api.eshop.local/api/v1
+    description: Development
+  - url: https://api.eshop.com/api/v1
+    description: Production
+
+tags:
+  - name: Auth
+    description: Регистрация, авторизация, JWT refresh, 2FA, email-верификация, восстановление пароля
+  - name: OAuth
+    description: Социальная авторизация (Google, VK, Yandex)
+  - name: Users
+    description: Профиль пользователя
+  - name: Addresses
+    description: Адреса доставки в личном кабинете
+  - name: PaymentMethods
+    description: Сохранённые способы оплаты
+  - name: Search
+    description: Полнотекстовый поиск, автодополнение, фасетная фильтрация
+  - name: Products
+    description: Публичный каталог товаров
+  - name: Categories
+    description: Категории товаров
+  - name: Reviews
+    description: Отзывы и рейтинги товаров
+  - name: Wishlist
+    description: Список желаний покупателя
+  - name: Cart
+    description: Корзина покупателя (авторизованная и гостевая)
+  - name: Coupons
+    description: Применение промо-кодов к корзине
+  - name: Shipping
+    description: Способы доставки
+  - name: Orders
+    description: Заказы покупателя
+  - name: Refunds
+    description: Возвраты (полные и частичные)
+  - name: Payments
+    description: Оплата заказов
+  - name: Notifications
+    description: Уведомления пользователя (in-app)
+  - name: Webhooks
+    description: Входящие webhook-уведомления от платёжного шлюза
+  - name: GDPR
+    description: Управление персональными данными (GDPR)
+  - name: "Admin: Products"
+    description: Управление товарами и вариантами (админ)
+  - name: "Admin: Orders"
+    description: Управление заказами (админ)
+  - name: "Admin: Refunds"
+    description: Управление возвратами (админ)
+  - name: "Admin: Users"
+    description: Управление пользователями (блокировка/разблокировка)
+  - name: "Admin: Coupons"
+    description: Управление промо-кодами (админ)
+  - name: "Admin: Reviews"
+    description: Модерация отзывов (админ)
+  - name: "Admin: Stats"
+    description: Статистика и аналитика (админ)
+
+paths:
+  # ═══════════════════════════════════════════════════════
+  # AUTH
+  # ═══════════════════════════════════════════════════════
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Регистрация нового пользователя
+      description: Требует CAPTCHA-токен. Хеширует пароль через argon2id. Создаёт запись GDPR-согласия.
+      operationId: registerUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Пользователь зарегистрирован
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "409":
+          description: Email уже зарегистрирован
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Авторизация по email и паролю
+      description: |
+        Требует CAPTCHA-токен. При 5+ неудачных попытках — временная блокировка (15 мин).
+        Возвращает JWT access_token (15 мин) и refresh_token (30 дней).
+      operationId: loginUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Авторизация успешна
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Неверный email или пароль
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Обновление JWT-токенов (ротация refresh_token)
+      description: |
+        Принимает текущий refresh_token, отзывает его и выдаёт новую пару.
+        При обнаружении повторного использования отозванного токена — отзываются все сессии пользователя.
+      operationId: refreshToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token:
+                  type: string
+      responses:
+        "200":
+          description: Новые токены
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Refresh token невалиден или отозван
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Выход (отзыв refresh_token)
+      operationId: logoutUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token:
+                  type: string
+      responses:
+        "204":
+          description: Выход выполнен
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Запрос на восстановление пароля
+      description: Всегда возвращает 200, чтобы не раскрывать наличие email в системе. Требует CAPTCHA.
+      operationId: forgotPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, captcha_token]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: user@example.com
+                captcha_token:
+                  type: string
+      responses:
+        "200":
+          description: Если email зарегистрирован, письмо отправлено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Сброс пароля по токену из email
+      description: После успешного сброса все refresh_token пользователя отзываются.
+      operationId: resetPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetPasswordRequest"
+      responses:
+        "200":
+          description: Пароль успешно изменён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          description: Токен невалиден или истёк
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Подтвердить email по токену из письма
+      operationId: verifyEmail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  description: Токен из письма верификации
+      responses:
+        "200":
+          description: Email подтверждён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          description: Токен невалиден или истёк
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Повторно отправить письмо верификации email
+      description: Rate limit — 1 запрос в 60 секунд.
+      operationId: resendVerification
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Письмо отправлено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Email уже подтверждён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /auth/2fa/setup:
+    post:
+      tags: [Auth]
+      summary: Инициализировать настройку 2FA (TOTP)
+      description: |
+        Генерирует TOTP-секрет и 10 резервных кодов.
+        Секрет шифруется AES-256 перед сохранением.
+        Для активации необходимо подтвердить кодом через /auth/2fa/confirm.
+      operationId: setup2FA
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Данные для настройки 2FA
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TwoFactorSetupResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: 2FA уже активирована
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/2fa/confirm:
+    post:
+      tags: [Auth]
+      summary: Подтвердить настройку 2FA кодом из приложения
+      operationId: confirm2FA
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+                  example: "123456"
+      responses:
+        "200":
+          description: 2FA активирована
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          description: Неверный код
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/2fa/verify:
+    post:
+      tags: [Auth]
+      summary: Верификация 2FA-кода при логине
+      description: Вызывается после логина, если у пользователя включена 2FA. Принимает 2fa_token из ответа /auth/login.
+      operationId: verify2FA
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [two_factor_token, code]
+              properties:
+                two_factor_token:
+                  type: string
+                  description: Токен из ответа /auth/login (requires_2fa=true)
+                code:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+                  description: TOTP-код из приложения-аутентификатора или резервный код
+      responses:
+        "200":
+          description: 2FA пройдена, токены выданы
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Неверный код или токен истёк
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Превышено количество попыток
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/2fa:
+    delete:
+      tags: [Auth]
+      summary: Отключить 2FA
+      description: Требует текущий пароль и TOTP-код для подтверждения.
+      operationId: disable2FA
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, code]
+              properties:
+                password:
+                  type: string
+                  format: password
+                code:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+      responses:
+        "200":
+          description: 2FA отключена
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "401":
+          description: Неверный пароль или код
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ═══════════════════════════════════════════════════════
+  # OAUTH
+  # ═══════════════════════════════════════════════════════
+  /auth/oauth/{provider}/url:
+    parameters:
+      - $ref: "#/components/parameters/OAuthProvider"
+    get:
+      tags: [OAuth]
+      summary: Получить URL авторизации OAuth-провайдера
+      description: Генерирует state (CSRF) и PKCE code_verifier, сохраняет в серверной сессии.
+      operationId: getOAuthUrl
+      responses:
+        "200":
+          description: URL для редиректа
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authorization_url:
+                    type: string
+                    format: uri
+        "400":
+          description: Неподдерживаемый провайдер
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /auth/oauth/{provider}/callback:
+    parameters:
+      - $ref: "#/components/parameters/OAuthProvider"
+    get:
+      tags: [OAuth]
+      summary: Callback от OAuth-провайдера
+      description: |
+        Обменивает authorization code на токены, получает профиль пользователя.
+        Если пользователь новый — создаёт аккаунт (gdpr_consent=false, потребуется подтверждение).
+        Если email совпадает с существующим — привязывает OAuth-аккаунт.
+      operationId: oauthCallback
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Авторизация через OAuth успешна
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/AuthResponse"
+                  - type: object
+                    properties:
+                      is_new_user:
+                        type: boolean
+                        description: true если пользователь зарегистрирован впервые
+        "400":
+          description: Невалидный state или code
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ═══════════════════════════════════════════════════════
+  # USERS
+  # ═══════════════════════════════════════════════════════
+  /users/me:
+    get:
+      tags: [Users]
+      summary: Профиль текущего пользователя
+      operationId: getCurrentUser
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Данные профиля
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+    patch:
+      tags: [Users]
+      summary: Обновить профиль
+      operationId: updateCurrentUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: Профиль обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /users/me/social-accounts:
+    get:
+      tags: [Users]
+      summary: Список привязанных OAuth-аккаунтов
+      operationId: listSocialAccounts
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Привязанные аккаунты
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SocialAccount"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /users/me/social-accounts/{provider}:
+    parameters:
+      - $ref: "#/components/parameters/OAuthProvider"
+    delete:
+      tags: [Users]
+      summary: Отвязать OAuth-аккаунт
+      description: Нельзя отвязать, если нет пароля и это единственный способ входа.
+      operationId: unlinkSocialAccount
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Аккаунт отвязан
+        "400":
+          description: Невозможно отвязать единственный способ входа
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # ADDRESSES
+  # ═══════════════════════════════════════════════════════
+  /users/me/addresses:
+    get:
+      tags: [Addresses]
+      summary: Список адресов доставки
+      operationId: listAddresses
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Список адресов
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Address"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+    post:
+      tags: [Addresses]
+      summary: Добавить адрес доставки
+      operationId: createAddress
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAddressRequest"
+      responses:
+        "201":
+          description: Адрес создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Address"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /users/me/addresses/{addressId}:
+    parameters:
+      - $ref: "#/components/parameters/AddressId"
+    put:
+      tags: [Addresses]
+      summary: Обновить адрес
+      operationId: updateAddress
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAddressRequest"
+      responses:
+        "200":
+          description: Адрес обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Address"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    delete:
+      tags: [Addresses]
+      summary: Удалить адрес
+      operationId: deleteAddress
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # SAVED PAYMENT METHODS
+  # ═══════════════════════════════════════════════════════
+  /users/me/payment-methods:
+    get:
+      tags: [PaymentMethods]
+      summary: Список сохранённых способов оплаты
+      description: Возвращает маскированные данные карт (last4, brand, expiry). Полный номер карты никогда не хранится.
+      operationId: listPaymentMethods
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Сохранённые карты
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SavedPaymentMethod"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /users/me/payment-methods/{paymentMethodId}:
+    parameters:
+      - name: paymentMethodId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      tags: [PaymentMethods]
+      summary: Удалить сохранённый способ оплаты
+      operationId: deletePaymentMethod
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    patch:
+      tags: [PaymentMethods]
+      summary: Установить как основной способ оплаты
+      operationId: setDefaultPaymentMethod
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                is_default:
+                  type: boolean
+                  example: true
+      responses:
+        "200":
+          description: Обновлено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SavedPaymentMethod"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # CATEGORIES
+  # ═══════════════════════════════════════════════════════
+  /categories:
+    get:
+      tags: [Categories]
+      summary: Дерево категорий (публичный, кешируется)
+      operationId: listCategories
+      responses:
+        "200":
+          description: Дерево категорий
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "public, max-age=300"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Category"
+
+  # ═══════════════════════════════════════════════════════
+  # PRODUCTS
+  # ═══════════════════════════════════════════════════════
+  /products:
+    get:
+      tags: [Products]
+      summary: Каталог товаров (публичный, пагинация, фильтры, кеш)
+      operationId: listProducts
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: category_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: search
+          in: query
+          description: Полнотекстовый поиск по названию и описанию
+          schema:
+            type: string
+        - name: min_price
+          in: query
+          schema:
+            type: number
+            minimum: 0
+        - name: max_price
+          in: query
+          schema:
+            type: number
+            minimum: 0
+        - name: in_stock
+          in: query
+          description: Только товары в наличии
+          schema:
+            type: boolean
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [price_asc, price_desc, name_asc, created_desc, popularity]
+            default: created_desc
+      responses:
+        "200":
+          description: Страница товаров
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: "public, max-age=60"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductListResponse"
+
+  /products/{productId}:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+    get:
+      tags: [Products]
+      summary: Карточка товара
+      operationId: getProduct
+      responses:
+        "200":
+          description: Данные товара
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # SEARCH
+  # ═══════════════════════════════════════════════════════
+  /search/products:
+    get:
+      tags: [Search]
+      summary: Полнотекстовый поиск товаров с фасетной фильтрацией
+      description: |
+        Использует MeiliSearch. Поддерживает фасеты (категория, бренд, цвет, размер, диапазон цен),
+        подсветку результатов, сортировку и пагинацию.
+      operationId: searchProducts
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Поисковый запрос (минимум 2 символа)
+          schema:
+            type: string
+            minLength: 2
+            example: "куртка"
+        - name: category
+          in: query
+          schema:
+            type: string
+            description: Slug категории
+        - name: brand
+          in: query
+          schema:
+            type: string
+        - name: color
+          in: query
+          schema:
+            type: string
+        - name: size
+          in: query
+          schema:
+            type: string
+        - name: price_min
+          in: query
+          schema:
+            type: number
+            minimum: 0
+        - name: price_max
+          in: query
+          schema:
+            type: number
+            minimum: 0
+        - name: rating_min
+          in: query
+          schema:
+            type: number
+            minimum: 1
+            maximum: 5
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [relevance, price_asc, price_desc, rating_desc, newest]
+            default: relevance
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Результаты поиска с фасетами
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchProductsResponse"
+
+  /search/autocomplete:
+    get:
+      tags: [Search]
+      summary: Автодополнение (подсказки при вводе)
+      description: Debounce на клиенте 300ms, минимум 2 символа. Кешируется 60 сек.
+      operationId: autocomplete
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 2
+            example: "крас"
+      responses:
+        "200":
+          description: Подсказки (до 5)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AutocompleteResponse"
+
+  # ═══════════════════════════════════════════════════════
+  # REVIEWS
+  # ═══════════════════════════════════════════════════════
+  /products/{productId}/reviews:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+    get:
+      tags: [Reviews]
+      summary: Список отзывов на товар (публичный)
+      operationId: listProductReviews
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 10
+            maximum: 50
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [newest, oldest, rating_high, rating_low, helpful]
+            default: newest
+      responses:
+        "200":
+          description: Отзывы с рейтинг-саммари
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewListResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    post:
+      tags: [Reviews]
+      summary: Написать отзыв на товар
+      description: |
+        Один отзыв на товар от одного пользователя. Автоматически проверяется,
+        покупал ли пользователь данный товар (is_verified_purchase).
+        Отзыв публикуется после модерации администратором.
+      operationId: createReview
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReviewRequest"
+      responses:
+        "201":
+          description: Отзыв создан (на модерации)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Review"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Отзыв от этого пользователя уже существует
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /reviews/{reviewId}:
+    parameters:
+      - name: reviewId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: [Reviews]
+      summary: Редактировать свой отзыв
+      description: После редактирования отзыв повторно отправляется на модерацию.
+      operationId: updateReview
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateReviewRequest"
+      responses:
+        "200":
+          description: Отзыв обновлён (на повторной модерации)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Review"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Не ваш отзыв
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    delete:
+      tags: [Reviews]
+      summary: Удалить свой отзыв
+      operationId: deleteReview
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Отзыв удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Не ваш отзыв
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # WISHLIST
+  # ═══════════════════════════════════════════════════════
+  /wishlist:
+    get:
+      tags: [Wishlist]
+      summary: Список желаний текущего пользователя
+      operationId: getWishlist
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Вишлист с товарами
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WishlistResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+    delete:
+      tags: [Wishlist]
+      summary: Очистить список желаний
+      operationId: clearWishlist
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Вишлист очищен
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /wishlist/items:
+    post:
+      tags: [Wishlist]
+      summary: Добавить товар в список желаний
+      operationId: addWishlistItem
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [product_id]
+              properties:
+                product_id:
+                  type: string
+                  format: uuid
+      responses:
+        "201":
+          description: Товар добавлен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WishlistItem"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Товар не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Товар уже в вишлисте
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /wishlist/items/{productId}:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+    delete:
+      tags: [Wishlist]
+      summary: Удалить товар из списка желаний
+      operationId: removeWishlistItem
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # CART
+  # ═══════════════════════════════════════════════════════
+  /cart:
+    get:
+      tags: [Cart]
+      summary: Содержимое корзины (с актуальными ценами)
+      description: |
+        Для авторизованных — Bearer token. Для гостей — заголовок X-Cart-Token.
+        Возвращает актуальные цены, информацию о вариантах и применённый купон.
+      operationId: getCart
+      security:
+        - bearerAuth: []
+        - cartToken: []
+      parameters:
+        - $ref: "#/components/parameters/CartToken"
+      responses:
+        "200":
+          description: Корзина
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cart"
+
+    delete:
+      tags: [Cart]
+      summary: Очистить корзину
+      operationId: clearCart
+      security:
+        - bearerAuth: []
+        - cartToken: []
+      parameters:
+        - $ref: "#/components/parameters/CartToken"
+      responses:
+        "204":
+          description: Очищена
+
+  /cart/items:
+    post:
+      tags: [Cart]
+      summary: Добавить товар в корзину
+      description: |
+        Если товар уже в корзине — увеличивает количество. Проверяет наличие на складе.
+        Поддерживает варианты (variant_id). Для гостей — X-Cart-Token (если нет, создаётся новый).
+      operationId: addCartItem
+      security:
+        - bearerAuth: []
+        - cartToken: []
+      parameters:
+        - $ref: "#/components/parameters/CartToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddCartItemRequest"
+      responses:
+        "201":
+          description: Добавлен
+          headers:
+            X-Cart-Token:
+              description: Токен гостевой корзины (только для первого добавления гостем)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CartItem"
+        "404":
+          description: Товар или вариант не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Недостаточно товара на складе
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /cart/items/{cartItemId}:
+    parameters:
+      - name: cartItemId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: [Cart]
+      summary: Изменить количество
+      operationId: updateCartItem
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [quantity]
+              properties:
+                quantity:
+                  type: integer
+                  minimum: 1
+                  example: 3
+      responses:
+        "200":
+          description: Обновлено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CartItem"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Недостаточно на складе
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    delete:
+      tags: [Cart]
+      summary: Удалить товар из корзины
+      operationId: removeCartItem
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # COUPONS (cart scope)
+  # ═══════════════════════════════════════════════════════
+  /cart/apply-coupon:
+    post:
+      tags: [Coupons]
+      summary: Применить промо-код к корзине
+      description: |
+        Проверяет: код существует и активен, не истёк, не превышен лимит использований,
+        не превышен лимит на пользователя, минимальная сумма заказа.
+      operationId: applyCoupon
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  example: "SPRING2025"
+      responses:
+        "200":
+          description: Купон применён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CouponApplyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Промо-код не найден или истёк
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: Условия купона не выполнены (мин. сумма, лимит и т.д.)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /cart/coupon:
+    delete:
+      tags: [Coupons]
+      summary: Убрать промо-код из корзины
+      operationId: removeCoupon
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Купон убран
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cart"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ═══════════════════════════════════════════════════════
+  # SHIPPING
+  # ═══════════════════════════════════════════════════════
+  /shipping-methods:
+    get:
+      tags: [Shipping]
+      summary: Список доступных способов доставки
+      operationId: listShippingMethods
+      responses:
+        "200":
+          description: Способы доставки
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ShippingMethod"
+
+  # ═══════════════════════════════════════════════════════
+  # ORDERS
+  # ═══════════════════════════════════════════════════════
+  /orders:
+    get:
+      tags: [Orders]
+      summary: История заказов текущего пользователя
+      operationId: listOrders
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, paid, processing, shipped, delivered, cancelled, return_requested, returned]
+      responses:
+        "200":
+          description: Список заказов
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+    post:
+      tags: [Orders]
+      summary: Создать заказ из корзины
+      description: |
+        Использует pessimistic locking для проверки остатков.
+        Адрес сохраняется как snapshot (JSONB) — изменение адреса не влияет на историю.
+        Корзина очищается после создания заказа.
+      operationId: createOrder
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+      responses:
+        "201":
+          description: Заказ создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "400":
+          description: Корзина пуста
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Недостаточно товара (с перечнем проблемных позиций)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockError"
+
+  /orders/{orderId}:
+    parameters:
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [Orders]
+      summary: Детали заказа
+      operationId: getOrder
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Заказ
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /orders/{orderId}/invoice:
+    parameters:
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [Orders]
+      summary: Скачать инвойс (PDF)
+      description: Генерирует PDF-инвойс для оплаченного заказа. Кешируется в CDN/S3.
+      operationId: getOrderInvoice
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: PDF-файл инвойса
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Заказ ещё не оплачен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ═══════════════════════════════════════════════════════
+  # REFUNDS (customer)
+  # ═══════════════════════════════════════════════════════
+  /orders/{orderId}/refunds:
+    parameters:
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [Refunds]
+      summary: Запросить возврат заказа (полный или частичный)
+      description: |
+        Допускается для заказов в статусе `paid` или `delivered`.
+        Срок — 14 дней с момента доставки (GDPR / Закон о защите прав потребителей).
+        Для частичного возврата укажите `type: "partial"` и массив `items`.
+      operationId: requestRefund
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRefundRequest"
+      responses:
+        "201":
+          description: Запрос на возврат создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refund"
+        "400":
+          description: Возврат невозможен (статус заказа или истёк срок)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # PAYMENTS
+  # ═══════════════════════════════════════════════════════
+  /payments:
+    post:
+      tags: [Payments]
+      summary: Оплатить заказ (симуляция)
+      description: |
+        Поддерживает оплату новой картой (card_token) или сохранённой (saved_payment_method_id).
+        Опция `save_card: true` сохраняет карту для будущих оплат (gateway_token шифруется AES-256).
+      operationId: createPayment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePaymentRequest"
+      responses:
+        "200":
+          description: Оплата выполнена
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "400":
+          description: Заказ уже оплачен или отменён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: Платёж отклонён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Заказ не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /payments/{paymentId}:
+    parameters:
+      - name: paymentId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: [Payments]
+      summary: Статус платежа
+      operationId: getPayment
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Платёж
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # NOTIFICATIONS
+  # ═══════════════════════════════════════════════════════
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: Список уведомлений текущего пользователя
+      operationId: listNotifications
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: is_read
+          in: query
+          schema:
+            type: boolean
+            description: Фильтр по прочитанности
+      responses:
+        "200":
+          description: Уведомления
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /notifications/{notificationId}/read:
+    parameters:
+      - name: notificationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: [Notifications]
+      summary: Пометить уведомление как прочитанное
+      operationId: markNotificationRead
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Помечено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Notification"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Пометить все уведомления как прочитанные
+      operationId: markAllNotificationsRead
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Все помечены
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ═══════════════════════════════════════════════════════
+  # WEBHOOKS
+  # ═══════════════════════════════════════════════════════
+  /webhooks/payment:
+    post:
+      tags: [Webhooks]
+      summary: Webhook от платёжного шлюза (асинхронное подтверждение)
+      description: |
+        Принимает уведомления от платёжного шлюза об изменении статуса платежа.
+        Подпись проверяется через HMAC-SHA256 (заголовок X-Webhook-Signature).
+        Не требует JWT-авторизации — аутентификация по HMAC.
+      operationId: paymentWebhook
+      parameters:
+        - name: X-Webhook-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+          description: HMAC-SHA256(body, webhook_secret)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transaction_id, status, amount]
+              properties:
+                transaction_id:
+                  type: string
+                status:
+                  type: string
+                  enum: [success, failed, refunded]
+                amount:
+                  type: number
+                  format: double
+                refund_id:
+                  type: string
+                  description: Только для status=refunded
+                metadata:
+                  type: object
+                  description: Дополнительные данные от шлюза
+      responses:
+        "200":
+          description: Webhook обработан
+        "401":
+          description: Невалидная HMAC-подпись
+        "404":
+          description: Транзакция не найдена
+
+  # ═══════════════════════════════════════════════════════
+  # GDPR
+  # ═══════════════════════════════════════════════════════
+  /gdpr/consents:
+    get:
+      tags: [GDPR]
+      summary: Текущие GDPR-согласия пользователя
+      operationId: listConsents
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Список согласий
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GdprConsent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+    put:
+      tags: [GDPR]
+      summary: Обновить GDPR-согласия
+      description: Сохраняет IP-адрес и User-Agent для аудита. Каждое изменение — отдельная запись.
+      operationId: updateConsents
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                marketing_emails:
+                  type: boolean
+                cookie_analytics:
+                  type: boolean
+      responses:
+        "200":
+          description: Согласия обновлены
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GdprConsent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /gdpr/export:
+    post:
+      tags: [GDPR]
+      summary: Запросить экспорт персональных данных (Right to Portability)
+      description: |
+        Обрабатывается асинхронно (Symfony Messenger). По завершении пользователь получает email
+        со ссылкой на скачивание (временная ссылка, TTL 48 часов). Формат: JSON.
+      operationId: requestDataExport
+      security:
+        - bearerAuth: []
+      responses:
+        "202":
+          description: Запрос принят, обработка начата
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GdprDataRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          description: Экспорт уже запрошен, дождитесь завершения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /gdpr/delete:
+    post:
+      tags: [GDPR]
+      summary: Запросить удаление персональных данных (Right to Erasure)
+      description: |
+        Soft delete пользователя. PII обезличивается (email → hash, name → «Удалённый пользователь»).
+        Заказы и платежи сохраняются для бухгалтерского учёта, но обезличиваются.
+        Обрабатывается асинхронно. Необратимо.
+      operationId: requestDataDeletion
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmation]
+              properties:
+                confirmation:
+                  type: string
+                  description: "Должно быть 'DELETE MY DATA'"
+                  example: "DELETE MY DATA"
+      responses:
+        "202":
+          description: Запрос на удаление принят
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GdprDataRequest"
+        "400":
+          description: Неверное подтверждение
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /gdpr/requests:
+    get:
+      tags: [GDPR]
+      summary: Статус GDPR-запросов пользователя
+      operationId: listGdprRequests
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Список запросов
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GdprDataRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: PRODUCTS
+  # ═══════════════════════════════════════════════════════
+  /admin/products:
+    get:
+      tags: ["Admin: Products"]
+      summary: Список всех товаров (включая неактивные)
+      operationId: adminListProducts
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: is_active
+          in: query
+          schema:
+            type: boolean
+        - name: search
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Товары
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+    post:
+      tags: ["Admin: Products"]
+      summary: Создать товар
+      operationId: adminCreateProduct
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminProductRequest"
+      responses:
+        "201":
+          description: Товар создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /admin/products/{productId}:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+    get:
+      tags: ["Admin: Products"]
+      summary: Детали товара (админ)
+      operationId: adminGetProduct
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Товар
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    patch:
+      tags: ["Admin: Products"]
+      summary: Обновить товар
+      description: Инвалидирует кеш каталога. Все изменения логируются в audit_log.
+      operationId: adminUpdateProduct
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminProductRequest"
+      responses:
+        "200":
+          description: Обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+    delete:
+      tags: ["Admin: Products"]
+      summary: Деактивировать товар (soft delete)
+      description: Устанавливает is_active=false. Товар остаётся в БД для ссылок из заказов.
+      operationId: adminDeleteProduct
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Деактивирован
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /admin/products/upload-image:
+    post:
+      tags: ["Admin: Products"]
+      summary: Загрузить изображение товара
+      description: Валидация типа (jpg/png/webp), размера (<5MB), конвертация в webp. Загрузка в CDN/S3.
+      operationId: adminUploadProductImage
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Изображение загружено
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  image_url:
+                    type: string
+                    format: uri
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          description: Файл слишком большой
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: Неподдерживаемый формат файла
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: CATEGORIES
+  # ═══════════════════════════════════════════════════════
+  /admin/categories:
+    post:
+      tags: ["Admin: Products"]
+      summary: Создать категорию
+      operationId: adminCreateCategory
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCategoryRequest"
+      responses:
+        "201":
+          description: Создана
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /admin/categories/{categoryId}:
+    parameters:
+      - name: categoryId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: ["Admin: Products"]
+      summary: Обновить категорию
+      operationId: adminUpdateCategory
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCategoryRequest"
+      responses:
+        "200":
+          description: Обновлена
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Category"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    delete:
+      tags: ["Admin: Products"]
+      summary: Деактивировать категорию
+      operationId: adminDeleteCategory
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Деактивирована
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Категория содержит активные товары
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: ORDERS
+  # ═══════════════════════════════════════════════════════
+  /admin/orders:
+    get:
+      tags: ["Admin: Orders"]
+      summary: Список всех заказов (с фильтрами)
+      operationId: adminListOrders
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, paid, processing, shipped, delivered, cancelled, return_requested, returned]
+        - name: date_from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: user_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Заказы
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/orders/{orderId}:
+    parameters:
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: ["Admin: Orders"]
+      summary: Детали заказа (админ)
+      operationId: adminGetOrder
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Заказ с полными данными покупателя
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    patch:
+      tags: ["Admin: Orders"]
+      summary: Обновить статус заказа
+      description: |
+        Допустимые переходы статусов:
+        - paid → processing → shipped → delivered
+        - pending/paid → cancelled
+        При переходе в `shipped` обязательны tracking_number и carrier.
+        Каждое изменение логируется в audit_log и отправляет email покупателю.
+      operationId: adminUpdateOrder
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [processing, shipped, delivered, cancelled]
+                tracking_number:
+                  type: string
+                  maxLength: 100
+                  description: Номер отслеживания (обязателен при status=shipped)
+                  example: "RU123456789CN"
+                carrier:
+                  type: string
+                  maxLength: 100
+                  description: Транспортная компания (обязателен при status=shipped)
+                  example: "СДЭК"
+      responses:
+        "200":
+          description: Статус обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "400":
+          description: Недопустимый переход статуса
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: REFUNDS
+  # ═══════════════════════════════════════════════════════
+  /admin/refunds:
+    get:
+      tags: ["Admin: Refunds"]
+      summary: Список запросов на возврат
+      operationId: adminListRefunds
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [requested, approved, rejected, completed]
+      responses:
+        "200":
+          description: Возвраты
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Refund"
+                  pagination:
+                    $ref: "#/components/schemas/Pagination"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/refunds/{refundId}:
+    parameters:
+      - name: refundId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: ["Admin: Refunds"]
+      summary: Детали запроса на возврат
+      operationId: adminGetRefund
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Данные возврата
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refund"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    patch:
+      tags: ["Admin: Refunds"]
+      summary: Одобрить или отклонить возврат
+      description: |
+        При одобрении автоматически инициируется возврат средств через платёжный шлюз.
+        Остатки товаров восстанавливаются. Email-уведомление покупателю.
+      operationId: adminProcessRefund
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [approved, rejected]
+                admin_comment:
+                  type: string
+                  maxLength: 1000
+      responses:
+        "200":
+          description: Возврат обработан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refund"
+        "400":
+          description: Возврат уже обработан или ошибка шлюза
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: STATISTICS
+  # ═══════════════════════════════════════════════════════
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: USERS
+  # ═══════════════════════════════════════════════════════
+  /admin/users:
+    get:
+      tags: ["Admin: Users"]
+      summary: Список пользователей (с поиском и фильтрами)
+      operationId: adminListUsers
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: search
+          in: query
+          description: Поиск по email или имени
+          schema:
+            type: string
+        - name: role
+          in: query
+          schema:
+            type: string
+            enum: [customer, admin, super_admin]
+        - name: is_blocked
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Пользователи
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUserListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/users/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      tags: ["Admin: Users"]
+      summary: Детали пользователя (админ)
+      description: Включает историю заказов, статус блокировки, GDPR-согласия.
+      operationId: adminGetUser
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Данные пользователя
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUserDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    patch:
+      tags: ["Admin: Users"]
+      summary: Заблокировать/разблокировать пользователя
+      description: |
+        Блокировка отзывает все refresh_token пользователя.
+        Действие логируется в audit_log.
+      operationId: adminUpdateUser
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                is_blocked:
+                  type: boolean
+                  description: true — заблокировать, false — разблокировать
+                block_reason:
+                  type: string
+                  maxLength: 500
+                  description: Причина блокировки (обязательна при is_blocked=true)
+      responses:
+        "200":
+          description: Пользователь обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUserDetail"
+        "400":
+          description: Нельзя заблокировать super_admin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: COUPONS
+  # ═══════════════════════════════════════════════════════
+  /admin/coupons:
+    get:
+      tags: ["Admin: Coupons"]
+      summary: Список промо-кодов
+      operationId: adminListCoupons
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: is_active
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Промо-коды
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminCouponListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+    post:
+      tags: ["Admin: Coupons"]
+      summary: Создать промо-код
+      operationId: adminCreateCoupon
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCouponRequest"
+      responses:
+        "201":
+          description: Промо-код создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Код уже существует
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /admin/coupons/{couponId}:
+    parameters:
+      - name: couponId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: ["Admin: Coupons"]
+      summary: Обновить или деактивировать промо-код
+      operationId: adminUpdateCoupon
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCouponRequest"
+      responses:
+        "200":
+          description: Промо-код обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: REVIEWS
+  # ═══════════════════════════════════════════════════════
+  /admin/reviews:
+    get:
+      tags: ["Admin: Reviews"]
+      summary: Список отзывов для модерации
+      operationId: adminListReviews
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, approved, rejected]
+      responses:
+        "200":
+          description: Отзывы
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminReviewListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/reviews/{reviewId}:
+    parameters:
+      - name: reviewId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: ["Admin: Reviews"]
+      summary: Одобрить или отклонить отзыв
+      description: |
+        При одобрении отзыв публикуется и рейтинг товара пересчитывается асинхронно.
+        При отклонении — отправляется уведомление автору.
+      operationId: adminModerateReview
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [approved, rejected]
+                rejection_reason:
+                  type: string
+                  maxLength: 500
+      responses:
+        "200":
+          description: Отзыв обработан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Review"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    delete:
+      tags: ["Admin: Reviews"]
+      summary: Удалить отзыв (админ)
+      description: Полное удаление. Рейтинг товара пересчитывается.
+      operationId: adminDeleteReview
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: PRODUCT VARIANTS
+  # ═══════════════════════════════════════════════════════
+  /admin/products/{productId}/variants:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+    get:
+      tags: ["Admin: Products"]
+      summary: Список вариантов товара
+      operationId: adminListProductVariants
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Варианты товара
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ProductVariant"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+    post:
+      tags: ["Admin: Products"]
+      summary: Создать вариант товара (размер/цвет/SKU)
+      operationId: adminCreateProductVariant
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminProductVariantRequest"
+      responses:
+        "201":
+          description: Вариант создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductVariant"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Товар не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Вариант с таким SKU уже существует
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+  /admin/products/{productId}/variants/{variantId}:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+      - name: variantId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      tags: ["Admin: Products"]
+      summary: Обновить вариант товара
+      operationId: adminUpdateProductVariant
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminProductVariantRequest"
+      responses:
+        "200":
+          description: Вариант обновлён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductVariant"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+
+    delete:
+      tags: ["Admin: Products"]
+      summary: Удалить вариант товара
+      operationId: adminDeleteProductVariant
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Удалён
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Вариант используется в незавершённых заказах
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  # ═══════════════════════════════════════════════════════
+  # ADMIN: STATISTICS
+  # ═══════════════════════════════════════════════════════
+  /admin/stats/dashboard:
+    get:
+      tags: ["Admin: Stats"]
+      summary: Дашборд — ключевые метрики (кешируется 5 мин)
+      operationId: adminDashboard
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Ключевые метрики
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardStats"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/stats/revenue:
+    get:
+      tags: ["Admin: Stats"]
+      summary: Выручка по периодам
+      operationId: adminRevenueStats
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: period
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [day, week, month]
+        - name: date_from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Данные выручки
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        period:
+                          type: string
+                          example: "2026-04-01"
+                        revenue:
+                          type: number
+                          format: double
+                        orders_count:
+                          type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+# ═══════════════════════════════════════════════════════════
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT access_token (RS256, TTL 15 мин).
+        Claims: {sub: user_id, role: 'customer'|'admin'|'super_admin', exp, iat}
+
+    cartToken:
+      type: apiKey
+      in: header
+      name: X-Cart-Token
+      description: |
+        Токен гостевой корзины для анонимных пользователей.
+        Генерируется сервером при первом добавлении товара в корзину без авторизации.
+
+  parameters:
+    ProductId:
+      name: productId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+    AddressId:
+      name: addressId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+    OAuthProvider:
+      name: provider
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [google, vk, yandex]
+
+    CartToken:
+      name: X-Cart-Token
+      in: header
+      required: false
+      description: |
+        Токен гостевой корзины. Используется для анонимных покупателей.
+        При первом добавлении товара в корзину без Bearer-авторизации
+        сервер генерирует токен и возвращает в заголовке ответа.
+      schema:
+        type: string
+
+  responses:
+    Unauthorized:
+      description: Не авторизован (JWT отсутствует или истёк)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    Forbidden:
+      description: Недостаточно прав (требуется роль admin)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    NotFound:
+      description: Ресурс не найден
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+    ValidationError:
+      description: Ошибка валидации
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ValidationError"
+
+    RateLimited:
+      description: Превышен лимит запросов
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            description: Секунды до разблокировки
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    # ─── Auth ────────────────────────────────────────────
+    RegisterRequest:
+      type: object
+      required: [email, password, name, captcha_token, gdpr_consent]
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          minLength: 8
+          description: "Минимум 8 символов, 1 заглавная, 1 цифра, 1 спецсимвол"
+          example: "Str0ngP@ss!"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: "Иван Иванов"
+        captcha_token:
+          type: string
+          description: Токен reCAPTCHA / hCaptcha
+        gdpr_consent:
+          type: boolean
+          description: Согласие на обработку персональных данных (обязательно true)
+
+    LoginRequest:
+      type: object
+      required: [email, password, captcha_token]
+      properties:
+        email:
+          type: string
+          format: email
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          example: "Str0ngP@ss!"
+        captcha_token:
+          type: string
+
+    ResetPasswordRequest:
+      type: object
+      required: [token, new_password]
+      properties:
+        token:
+          type: string
+        new_password:
+          type: string
+          format: password
+          minLength: 8
+
+    AuthResponse:
+      type: object
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        access_token:
+          type: string
+          description: JWT (RS256, TTL 15 мин). Null если requires_2fa=true.
+          nullable: true
+        refresh_token:
+          type: string
+          description: Opaque token (TTL 30 дней). Null если requires_2fa=true.
+          nullable: true
+        requires_2fa:
+          type: boolean
+          description: true если у пользователя включена 2FA и нужно пройти верификацию
+          default: false
+        two_factor_token:
+          type: string
+          nullable: true
+          description: Временный токен для /auth/2fa/verify (TTL 5 мин, только при requires_2fa=true)
+
+    # ─── User ────────────────────────────────────────────
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        role:
+          type: string
+          enum: [customer, admin, super_admin]
+        email_verified:
+          type: boolean
+          description: Подтверждён ли email
+        has_2fa:
+          type: boolean
+          description: Включена ли двухфакторная аутентификация
+        has_password:
+          type: boolean
+          description: false если зарегистрирован только через OAuth
+        gdpr_consent:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        phone:
+          type: string
+          maxLength: 20
+
+    SocialAccount:
+      type: object
+      properties:
+        provider:
+          type: string
+          enum: [google, vk, yandex]
+        provider_email:
+          type: string
+          format: email
+        created_at:
+          type: string
+          format: date-time
+
+    # ─── Address ─────────────────────────────────────────
+    Address:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+          example: "Дом"
+        city:
+          type: string
+        street:
+          type: string
+        building:
+          type: string
+        apartment:
+          type: string
+          nullable: true
+        postal_code:
+          type: string
+        is_default:
+          type: boolean
+
+    CreateAddressRequest:
+      type: object
+      required: [city, street, building, postal_code]
+      properties:
+        label:
+          type: string
+          maxLength: 50
+          example: "Дом"
+        city:
+          type: string
+          maxLength: 100
+          example: "Москва"
+        street:
+          type: string
+          maxLength: 255
+          example: "ул. Ленина"
+        building:
+          type: string
+          maxLength: 50
+          example: "12А"
+        apartment:
+          type: string
+          maxLength: 20
+          example: "42"
+        postal_code:
+          type: string
+          maxLength: 20
+          example: "101000"
+        is_default:
+          type: boolean
+          default: false
+
+    # ─── Saved Payment Method ────────────────────────────
+    SavedPaymentMethod:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        card_last4:
+          type: string
+          example: "4242"
+        card_brand:
+          type: string
+          example: "Visa"
+        card_exp_month:
+          type: integer
+          example: 12
+        card_exp_year:
+          type: integer
+          example: 2028
+        is_default:
+          type: boolean
+
+    # ─── Category ────────────────────────────────────────
+    Category:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        parent_id:
+          type: string
+          format: uuid
+          nullable: true
+        children:
+          type: array
+          items:
+            $ref: "#/components/schemas/Category"
+
+    AdminCategoryRequest:
+      type: object
+      required: [name, slug]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        slug:
+          type: string
+          maxLength: 100
+        parent_id:
+          type: string
+          format: uuid
+          nullable: true
+        sort_order:
+          type: integer
+          default: 0
+        is_active:
+          type: boolean
+          default: true
+
+    # ─── Product ─────────────────────────────────────────
+    Product:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        price:
+          type: number
+          format: double
+          example: 2999.99
+        image_url:
+          type: string
+          nullable: true
+        images:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductImage"
+          description: Галерея изображений товара
+        category:
+          $ref: "#/components/schemas/Category"
+        sku:
+          type: string
+        stock:
+          type: integer
+        is_active:
+          type: boolean
+        avg_rating:
+          type: number
+          format: double
+          nullable: true
+          description: Средний рейтинг (1.0-5.0), null если нет отзывов
+          example: 4.3
+        review_count:
+          type: integer
+          description: Количество одобренных отзывов
+          example: 47
+        variants:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductVariant"
+          description: Варианты товара (размер/цвет)
+        created_at:
+          type: string
+          format: date-time
+
+    AdminProductRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 255
+        description:
+          type: string
+        price:
+          type: number
+          format: double
+          minimum: 0.01
+        image_url:
+          type: string
+          format: uri
+        category_id:
+          type: string
+          format: uuid
+        sku:
+          type: string
+          maxLength: 100
+        stock:
+          type: integer
+          minimum: 0
+        is_active:
+          type: boolean
+
+    ProductListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Product"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    # ─── Cart ────────────────────────────────────────────
+    Cart:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/CartItem"
+        total_amount:
+          type: number
+          format: double
+          description: Итого до скидки
+          example: 8999.97
+        discount_amount:
+          type: number
+          format: double
+          description: Сумма скидки по купону
+          example: 750.00
+        final_amount:
+          type: number
+          format: double
+          description: Итого после скидки
+          example: 8249.97
+        session_token:
+          type: string
+          nullable: true
+          description: Токен гостевой корзины (только для неавторизованных)
+        applied_coupon:
+          type: object
+          nullable: true
+          properties:
+            code:
+              type: string
+              example: "SPRING2025"
+            type:
+              type: string
+              enum: [percentage, fixed_amount]
+            value:
+              type: number
+              format: double
+
+    CartItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        product:
+          $ref: "#/components/schemas/Product"
+        variant:
+          $ref: "#/components/schemas/ProductVariant"
+          nullable: true
+          description: Выбранный вариант (null если товар без вариантов)
+        quantity:
+          type: integer
+          example: 2
+
+    AddCartItemRequest:
+      type: object
+      required: [product_id, quantity]
+      properties:
+        product_id:
+          type: string
+          format: uuid
+        variant_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: ID варианта (обязателен если у товара есть варианты)
+        quantity:
+          type: integer
+          minimum: 1
+          example: 1
+
+    # ─── Order ───────────────────────────────────────────
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending, paid, processing, shipped, delivered, cancelled, return_requested, returned]
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderItem"
+        address_snapshot:
+          $ref: "#/components/schemas/Address"
+        total_amount:
+          type: number
+          format: double
+          description: Итого (товары + доставка - скидка)
+        discount_amount:
+          type: number
+          format: double
+          description: Сумма скидки по купону
+          example: 750.00
+        shipping_amount:
+          type: number
+          format: double
+          description: Стоимость доставки
+          example: 350.00
+        shipping_method:
+          $ref: "#/components/schemas/ShippingMethod"
+        tracking_number:
+          type: string
+          nullable: true
+          description: Номер отслеживания (заполняется при отправке)
+          example: "RU123456789CN"
+        carrier:
+          type: string
+          nullable: true
+          description: Транспортная компания
+          example: "СДЭК"
+        coupon_code:
+          type: string
+          nullable: true
+          description: Использованный промо-код
+        payment:
+          $ref: "#/components/schemas/Payment"
+        refund:
+          $ref: "#/components/schemas/Refund"
+        created_at:
+          type: string
+          format: date-time
+
+    OrderItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        product_id:
+          type: string
+          format: uuid
+        product_name:
+          type: string
+          description: Название на момент покупки (snapshot)
+        variant_id:
+          type: string
+          format: uuid
+          nullable: true
+        variant_name:
+          type: string
+          nullable: true
+          description: "Описание варианта (snapshot), например: 'Чёрный / M'"
+        quantity:
+          type: integer
+        price_at_purchase:
+          type: number
+          format: double
+
+    CreateOrderRequest:
+      type: object
+      required: [address_id, shipping_method_id]
+      properties:
+        address_id:
+          type: string
+          format: uuid
+        shipping_method_id:
+          type: string
+          format: uuid
+        coupon_code:
+          type: string
+          description: Промо-код (опционально, если не применён через /cart/apply-coupon)
+
+    OrderListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Order"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    # ─── Payment ─────────────────────────────────────────
+    Payment:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        amount:
+          type: number
+          format: double
+        status:
+          type: string
+          enum: [pending, completed, failed, refunded, partially_refunded]
+        method:
+          type: string
+          enum: [card]
+        created_at:
+          type: string
+          format: date-time
+
+    CreatePaymentRequest:
+      type: object
+      required: [order_id, idempotency_key]
+      properties:
+        order_id:
+          type: string
+          format: uuid
+        idempotency_key:
+          type: string
+          format: uuid
+          description: Ключ идемпотентности для защиты от двойных списаний
+        card_token:
+          type: string
+          description: Токен новой карты (симуляция). Обязателен, если нет saved_payment_method_id.
+        saved_payment_method_id:
+          type: string
+          format: uuid
+          description: ID сохранённой карты. Если указан — card_token игнорируется.
+        save_card:
+          type: boolean
+          default: false
+          description: Сохранить карту для будущих оплат (только при card_token)
+
+    # ─── Refund ──────────────────────────────────────────
+    Refund:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [full, partial]
+        amount:
+          type: number
+          format: double
+        reason:
+          type: string
+        status:
+          type: string
+          enum: [requested, approved, rejected, completed]
+        admin_comment:
+          type: string
+          nullable: true
+        refund_items:
+          type: array
+          nullable: true
+          description: Позиции частичного возврата (null для полного)
+          items:
+            $ref: "#/components/schemas/RefundItem"
+        requested_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    # ─── Product Variant ─────────────────────────────────
+    ProductVariant:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        product_id:
+          type: string
+          format: uuid
+        sku:
+          type: string
+          example: "JACKET-BLK-M"
+        size:
+          type: string
+          nullable: true
+          example: "M"
+        color:
+          type: string
+          nullable: true
+          example: "Чёрный"
+        price_modifier:
+          type: number
+          format: double
+          description: Дельта к базовой цене товара (может быть отрицательной)
+          example: 500.00
+        stock:
+          type: integer
+          example: 25
+        is_active:
+          type: boolean
+
+    AdminProductVariantRequest:
+      type: object
+      required: [sku, stock]
+      properties:
+        sku:
+          type: string
+          maxLength: 100
+          example: "JACKET-BLK-M"
+        size:
+          type: string
+          maxLength: 50
+          nullable: true
+        color:
+          type: string
+          maxLength: 50
+          nullable: true
+        price_modifier:
+          type: number
+          format: double
+          default: 0
+        stock:
+          type: integer
+          minimum: 0
+        is_active:
+          type: boolean
+          default: true
+
+    # ─── Product Image ───────────────────────────────────
+    ProductImage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        url:
+          type: string
+          format: uri
+        alt_text:
+          type: string
+          nullable: true
+        sort_order:
+          type: integer
+        is_primary:
+          type: boolean
+
+    # ─── Review ──────────────────────────────────────────
+    Review:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        product_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        user_name:
+          type: string
+          description: Имя автора (публичное)
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        title:
+          type: string
+        body:
+          type: string
+        is_verified_purchase:
+          type: boolean
+          description: Автоматически определяется по истории заказов
+        status:
+          type: string
+          enum: [pending, approved, rejected]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateReviewRequest:
+      type: object
+      required: [rating, title, body]
+      properties:
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        title:
+          type: string
+          minLength: 3
+          maxLength: 200
+          example: "Отличная куртка!"
+        body:
+          type: string
+          minLength: 10
+          maxLength: 5000
+          example: "Куртка села идеально, качество на высоте. Рекомендую."
+
+    ReviewListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Review"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+        rating_summary:
+          type: object
+          properties:
+            average:
+              type: number
+              format: double
+              example: 4.3
+            total_reviews:
+              type: integer
+              example: 47
+            distribution:
+              type: object
+              description: Количество отзывов по каждой оценке
+              properties:
+                "5":
+                  type: integer
+                "4":
+                  type: integer
+                "3":
+                  type: integer
+                "2":
+                  type: integer
+                "1":
+                  type: integer
+
+    AdminReviewListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Review"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    # ─── Wishlist ────────────────────────────────────────
+    WishlistResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WishlistItem"
+        total_items:
+          type: integer
+
+    WishlistItem:
+      type: object
+      properties:
+        product_id:
+          type: string
+          format: uuid
+        product:
+          $ref: "#/components/schemas/Product"
+        added_at:
+          type: string
+          format: date-time
+
+    # ─── Coupon ──────────────────────────────────────────
+    Coupon:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+          example: "SPRING2025"
+        type:
+          type: string
+          enum: [percentage, fixed_amount]
+        value:
+          type: number
+          format: double
+          description: Процент (1-100) или фиксированная сумма
+          example: 15.0
+        min_order_amount:
+          type: number
+          format: double
+          nullable: true
+          example: 5000.00
+        max_uses:
+          type: integer
+          nullable: true
+          description: Общий лимит использований (null = безлимит)
+        max_uses_per_user:
+          type: integer
+          nullable: true
+        current_uses:
+          type: integer
+        is_active:
+          type: boolean
+        valid_from:
+          type: string
+          format: date-time
+        valid_until:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    CouponApplyResponse:
+      type: object
+      properties:
+        coupon:
+          $ref: "#/components/schemas/Coupon"
+        discount_amount:
+          type: number
+          format: double
+          description: Рассчитанная скидка для текущей корзины
+          example: 750.00
+        cart_total_before:
+          type: number
+          format: double
+        cart_total_after:
+          type: number
+          format: double
+
+    AdminCouponRequest:
+      type: object
+      required: [code, type, value]
+      properties:
+        code:
+          type: string
+          maxLength: 50
+          example: "SPRING2025"
+        type:
+          type: string
+          enum: [percentage, fixed_amount]
+        value:
+          type: number
+          format: double
+          minimum: 0.01
+        min_order_amount:
+          type: number
+          format: double
+          nullable: true
+        max_uses:
+          type: integer
+          nullable: true
+        max_uses_per_user:
+          type: integer
+          nullable: true
+          default: 1
+        is_active:
+          type: boolean
+          default: true
+        valid_from:
+          type: string
+          format: date-time
+        valid_until:
+          type: string
+          format: date-time
+          nullable: true
+
+    AdminCouponListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Coupon"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    # ─── Shipping Method ─────────────────────────────────
+    ShippingMethod:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: "СДЭК Экспресс"
+        code:
+          type: string
+          example: "cdek_express"
+        price:
+          type: number
+          format: double
+          example: 350.00
+        estimated_days_min:
+          type: integer
+          example: 1
+        estimated_days_max:
+          type: integer
+          example: 3
+        is_active:
+          type: boolean
+
+    # ─── Notification ────────────────────────────────────
+    Notification:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [order_status, payment, refund, review_moderated, promo, system]
+          description: Тип уведомления
+        title:
+          type: string
+        body:
+          type: string
+        is_read:
+          type: boolean
+        payload:
+          type: object
+          nullable: true
+          description: Дополнительные данные (order_id, refund_id и т.д.)
+        created_at:
+          type: string
+          format: date-time
+
+    NotificationListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Notification"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+        unread_count:
+          type: integer
+
+    # ─── Search ──────────────────────────────────────────
+    SearchProductsResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/Product"
+              - type: object
+                properties:
+                  _highlight:
+                    type: object
+                    description: Подсвеченные совпадения (<mark>)
+                    properties:
+                      name:
+                        type: string
+                      description:
+                        type: string
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+        facets:
+          type: object
+          description: Фасеты для фильтрации
+          properties:
+            categories:
+              type: array
+              items:
+                type: object
+                properties:
+                  slug:
+                    type: string
+                  name:
+                    type: string
+                  count:
+                    type: integer
+            brands:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  count:
+                    type: integer
+            colors:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  count:
+                    type: integer
+            sizes:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  count:
+                    type: integer
+            price_range:
+              type: object
+              properties:
+                min:
+                  type: number
+                max:
+                  type: number
+        query_time_ms:
+          type: integer
+          description: Время выполнения запроса в мс
+          example: 12
+
+    AutocompleteResponse:
+      type: object
+      properties:
+        suggestions:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            properties:
+              text:
+                type: string
+                example: "красная куртка"
+              product_id:
+                type: string
+                format: uuid
+                nullable: true
+                description: Если подсказка привязана к конкретному товару
+              category:
+                type: string
+                nullable: true
+
+    # ─── Refund (extended) ───────────────────────────────
+    CreateRefundRequest:
+      type: object
+      required: [reason, type]
+      properties:
+        reason:
+          type: string
+          maxLength: 2000
+          example: "Товар не соответствует описанию"
+        type:
+          type: string
+          enum: [full, partial]
+        items:
+          type: array
+          description: Обязателен для type=partial
+          items:
+            $ref: "#/components/schemas/RefundItemRequest"
+
+    RefundItemRequest:
+      type: object
+      required: [order_item_id, quantity]
+      properties:
+        order_item_id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          minimum: 1
+        reason:
+          type: string
+          maxLength: 500
+
+    RefundItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_item_id:
+          type: string
+          format: uuid
+        product_name:
+          type: string
+        quantity:
+          type: integer
+        amount:
+          type: number
+          format: double
+        reason:
+          type: string
+          nullable: true
+
+    # ─── 2FA ─────────────────────────────────────────────
+    TwoFactorSetupResponse:
+      type: object
+      properties:
+        secret:
+          type: string
+          description: TOTP-секрет (Base32)
+        qr_code_uri:
+          type: string
+          format: uri
+          description: otpauth:// URI для QR-кода
+        backup_codes:
+          type: array
+          items:
+            type: string
+          description: 10 одноразовых резервных кодов
+          example: ["a1b2c3d4", "e5f6g7h8", "i9j0k1l2"]
+
+    # ─── Admin User ──────────────────────────────────────
+    AdminUserDetail:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        phone:
+          type: string
+          nullable: true
+        role:
+          type: string
+          enum: [customer, admin, super_admin]
+        email_verified:
+          type: boolean
+        has_2fa:
+          type: boolean
+        is_blocked:
+          type: boolean
+        block_reason:
+          type: string
+          nullable: true
+        orders_count:
+          type: integer
+        total_spent:
+          type: number
+          format: double
+        gdpr_consent:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        last_login_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    AdminUserListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminUserDetail"
+        pagination:
+          $ref: "#/components/schemas/Pagination"
+
+    # ─── GDPR ────────────────────────────────────────────
+    GdprConsent:
+      type: object
+      properties:
+        consent_type:
+          type: string
+          enum: [privacy_policy, marketing_emails, data_processing, cookie_analytics]
+        granted:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    GdprDataRequest:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        request_type:
+          type: string
+          enum: [export, deletion]
+        status:
+          type: string
+          enum: [pending, processing, completed, failed]
+        download_url:
+          type: string
+          format: uri
+          nullable: true
+          description: Временная ссылка на скачивание (TTL 48ч, только для export)
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    # ─── Admin Stats ─────────────────────────────────────
+    DashboardStats:
+      type: object
+      properties:
+        period:
+          type: string
+          example: "2026-04"
+        total_orders:
+          type: integer
+        total_revenue:
+          type: number
+          format: double
+        total_customers:
+          type: integer
+        pending_refunds:
+          type: integer
+        pending_reviews:
+          type: integer
+          description: Отзывы, ожидающие модерации
+        total_discounts:
+          type: number
+          format: double
+          description: Общая сумма выданных скидок за период
+        top_coupons:
+          type: array
+          description: Самые используемые купоны
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+              uses:
+                type: integer
+              total_discount:
+                type: number
+                format: double
+        top_categories:
+          type: array
+          items:
+            type: object
+            properties:
+              category_name:
+                type: string
+              total_sold:
+                type: integer
+              revenue:
+                type: number
+                format: double
+        order_status_breakdown:
+          type: object
+          properties:
+            pending:
+              type: integer
+            paid:
+              type: integer
+            processing:
+              type: integer
+            shipped:
+              type: integer
+            delivered:
+              type: integer
+            cancelled:
+              type: integer
+
+    # ─── Stock Error ─────────────────────────────────────
+    StockError:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              example: "INSUFFICIENT_STOCK"
+            message:
+              type: string
+            unavailable_items:
+              type: array
+              items:
+                type: object
+                properties:
+                  product_id:
+                    type: string
+                    format: uuid
+                  product_name:
+                    type: string
+                  requested:
+                    type: integer
+                  available:
+                    type: integer
+
+    # ─── Common ──────────────────────────────────────────
+    Pagination:
+      type: object
+      properties:
+        page:
+          type: integer
+        limit:
+          type: integer
+        total_items:
+          type: integer
+        total_pages:
+          type: integer
+
+    MessageResponse:
+      type: object
+      properties:
+        message:
+          type: string
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              example: "NOT_FOUND"
+            message:
+              type: string
+              example: "Ресурс не найден"
+
+    ValidationError:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              example: "VALIDATION_ERROR"
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                  message:
+                    type: string

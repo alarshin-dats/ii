@@ -1,0 +1,25 @@
+@startuml C4_L1_SystemContext
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+
+LAYOUT_WITH_LEGEND()
+
+title System Context Diagram — Интернет-магазин (L1)
+
+Person(customer, "Покупатель", "Просматривает каталог, оформляет заказы, управляет профилем, адресами доставки и сохранёнными способами оплаты")
+Person(admin, "Администратор", "Управляет товарами, заказами, возвратами, просматривает статистику продаж")
+
+System(eshop, "Интернет-магазин", "E-commerce платформа: каталог товаров, корзина, оформление заказов, оплата, доставка, личный кабинет, админ-панель. Обрабатывает персональные данные в соответствии с GDPR")
+
+System_Ext(email_system, "Email-сервис", "Транзакционные письма: регистрация, восстановление пароля, статусы заказов, уведомления о возвратах")
+System_Ext(payment_gateway, "Платёжный шлюз", "Процессинг платежей и возвратов банковскими картами (симуляция)")
+System_Ext(oauth_provider, "OAuth-провайдеры", "Google, VK, Yandex — социальная аутентификация через OAuth 2.0")
+System_Ext(captcha_service, "CAPTCHA-сервис", "reCAPTCHA / hCaptcha — защита форм от ботов")
+
+Rel(customer, eshop, "Просматривает каталог, оформляет заказы, управляет ЛК", "HTTPS")
+Rel(admin, eshop, "Управляет товарами, заказами, возвратами, статистикой", "HTTPS")
+Rel(eshop, email_system, "Отправляет email-уведомления", "SMTP / API")
+Rel(eshop, payment_gateway, "Процессинг платежей и возвратов", "HTTPS / API")
+Rel(eshop, oauth_provider, "Аутентификация через соцсети", "OAuth 2.0")
+Rel(eshop, captcha_service, "Верификация CAPTCHA-токенов", "HTTPS / API")
+
+@enduml

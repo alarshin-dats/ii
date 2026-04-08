@@ -1,0 +1,730 @@
+@startuml ER_Diagram
+title ER-диаграмма — Интернет-магазин (Amazon-level)
+
+skinparam linetype ortho
+
+' ═══════════════════════════════════════════════════
+' ПОЛЬЗОВАТЕЛИ И АУТЕНТИФИКАЦИЯ
+' ═══════════════════════════════════════════════════
+
+entity "users" as users {
+    * **id** : UUID <<PK>>
+    --
+    * email : VARCHAR(255) <<UNIQUE>>
+      password_hash : VARCHAR(255) <<nullable, null для OAuth-only>>
+    * name : VARCHAR(100)
+      phone : VARCHAR(20)
+    * role : VARCHAR(20) <<default: 'customer'>>
+    * is_active : BOOLEAN <<default: true>>
+      email_verified_at : TIMESTAMP <<nullable>>
+    * gdpr_consent : BOOLEAN <<default: false>>
+      gdpr_consent_at : TIMESTAMP
+      last_login_at : TIMESTAMP
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+      deleted_at : TIMESTAMP <<soft delete>>
+}
+
+note right of users
+  role ∈ {
+    'customer',
+    'admin',
+    'super_admin'
+  }
+  password_hash is NULL
+  when user registered
+  via OAuth only.
+  email_verified_at = NULL
+  пока не подтверждена почта.
+end note
+
+entity "social_accounts" as social {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * provider : VARCHAR(20)
+    * provider_user_id : VARCHAR(255)
+      provider_email : VARCHAR(255)
+    * created_at : TIMESTAMP
+    --
+    <<UNIQUE(provider, provider_user_id)>>
+}
+
+note right of social
+  provider ∈ {
+    'google',
+    'vk',
+    'yandex'
+  }
+end note
+
+entity "password_reset_tokens" as prt {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * token : VARCHAR(255) <<UNIQUE, hashed>>
+    * expires_at : TIMESTAMP
+    * created_at : TIMESTAMP
+}
+
+entity "email_verification_tokens" as evt {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * token_hash : VARCHAR(255) <<UNIQUE>>
+    * expires_at : TIMESTAMP
+    * created_at : TIMESTAMP
+}
+
+note right of evt
+  Токен отправляется на почту.
+  В БД хранится только SHA-256
+  хеш. TTL = 24 часа.
+  Повторная отправка —
+  rate limit 1 раз / 60 сек.
+end note
+
+entity "refresh_tokens" as rtokens {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * token : VARCHAR(512) <<UNIQUE, hashed>>
+    * expires_at : TIMESTAMP
+    * created_at : TIMESTAMP
+      revoked_at : TIMESTAMP
+}
+
+entity "user_2fa_secrets" as twofa {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK, UNIQUE>>
+    * secret_encrypted : VARCHAR(255) <<AES-256>>
+    * backup_codes : JSONB
+    * is_enabled : BOOLEAN <<default: false>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+note right of twofa
+  TOTP (RFC 6238).
+  secret хранится
+  зашифрованным (AES-256).
+  backup_codes — массив
+  из 10 одноразовых кодов
+  (bcrypt-hashed).
+end note
+
+' ═══════════════════════════════════════════════════
+' ЛИЧНЫЙ КАБИНЕТ
+' ═══════════════════════════════════════════════════
+
+entity "addresses" as addresses {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * label : VARCHAR(50)
+    * city : VARCHAR(100)
+    * street : VARCHAR(255)
+    * building : VARCHAR(50)
+      apartment : VARCHAR(20)
+    * postal_code : VARCHAR(20)
+    * is_default : BOOLEAN
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+entity "saved_payment_methods" as spm {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * card_last4 : CHAR(4)
+    * card_brand : VARCHAR(20)
+    * card_exp_month : SMALLINT
+    * card_exp_year : SMALLINT
+    * gateway_token : VARCHAR(255) <<encrypted>>
+    * is_default : BOOLEAN
+    * created_at : TIMESTAMP
+}
+
+note right of spm
+  gateway_token хранится
+  зашифрованным (AES-256).
+  Полный номер карты
+  НИКОГДА не сохраняется
+  (PCI DSS compliance).
+end note
+
+' ═══════════════════════════════════════════════════
+' КАТАЛОГ
+' ═══════════════════════════════════════════════════
+
+entity "categories" as categories {
+    * **id** : UUID <<PK>>
+    --
+    * name : VARCHAR(100)
+    * slug : VARCHAR(100) <<UNIQUE>>
+      parent_id : UUID <<FK, self>>
+    * sort_order : INTEGER <<default: 0>>
+    * is_active : BOOLEAN <<default: true>>
+}
+
+entity "products" as products {
+    * **id** : UUID <<PK>>
+    --
+    * name : VARCHAR(255)
+    * description : TEXT
+    * price : DECIMAL(10,2)
+      image_url : VARCHAR(500)
+    * category_id : UUID <<FK>>
+    * sku : VARCHAR(100) <<UNIQUE>>
+    * stock : INTEGER
+    * is_active : BOOLEAN <<default: true>>
+      avg_rating : DECIMAL(2,1) <<default: 0.0>>
+      review_count : INTEGER <<default: 0>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+note right of products
+  avg_rating и review_count —
+  денормализованные поля,
+  обновляются триггером
+  или при CRUD review.
+  stock — суммарный остаток
+  (если есть варианты, stock
+  = SUM(variant.stock)).
+end note
+
+entity "product_variants" as variants {
+    * **id** : UUID <<PK>>
+    --
+    * product_id : UUID <<FK>>
+    * sku : VARCHAR(100) <<UNIQUE>>
+    * name : VARCHAR(255)
+    * price_override : DECIMAL(10,2) <<nullable>>
+    * stock : INTEGER
+    * attributes : JSONB
+    * is_active : BOOLEAN <<default: true>>
+    * sort_order : INTEGER <<default: 0>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+note right of variants
+  name: "Красный / XL"
+  attributes: {
+    "color": "Красный",
+    "size": "XL"
+  }
+  price_override = NULL →
+  используется product.price.
+  stock управляется на
+  уровне варианта.
+end note
+
+entity "product_images" as images {
+    * **id** : UUID <<PK>>
+    --
+    * product_id : UUID <<FK>>
+    * url : VARCHAR(500)
+    * alt_text : VARCHAR(255)
+    * sort_order : INTEGER <<default: 0>>
+    * is_main : BOOLEAN <<default: false>>
+    * created_at : TIMESTAMP
+}
+
+note right of images
+  Несколько изображений
+  на товар. is_main = true
+  для главного фото.
+  Хранение — S3 / CDN.
+end note
+
+' ═══════════════════════════════════════════════════
+' ОТЗЫВЫ
+' ═══════════════════════════════════════════════════
+
+entity "reviews" as reviews {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * product_id : UUID <<FK>>
+    * rating : SMALLINT
+    * title : VARCHAR(255)
+      body : TEXT
+    * is_verified_purchase : BOOLEAN <<default: false>>
+    * is_moderated : BOOLEAN <<default: false>>
+    * is_published : BOOLEAN <<default: false>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+    --
+    <<UNIQUE(user_id, product_id)>>
+}
+
+note right of reviews
+  rating ∈ {1, 2, 3, 4, 5}
+  is_verified_purchase = true
+  если user покупал product.
+  Публикуется после
+  модерации админом
+  (is_moderated + is_published).
+  Один отзыв на товар
+  от одного пользователя.
+end note
+
+' ═══════════════════════════════════════════════════
+' ВИШЛИСТ
+' ═══════════════════════════════════════════════════
+
+entity "wishlists" as wishlists {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK, UNIQUE>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+entity "wishlist_items" as wishlist_items {
+    * **id** : UUID <<PK>>
+    --
+    * wishlist_id : UUID <<FK>>
+    * product_id : UUID <<FK>>
+    * added_at : TIMESTAMP
+    --
+    <<UNIQUE(wishlist_id, product_id)>>
+}
+
+' ═══════════════════════════════════════════════════
+' КУПОНЫ / ПРОМО-КОДЫ
+' ═══════════════════════════════════════════════════
+
+entity "coupons" as coupons {
+    * **id** : UUID <<PK>>
+    --
+    * code : VARCHAR(50) <<UNIQUE>>
+    * type : VARCHAR(20)
+    * value : DECIMAL(10,2)
+      min_order_amount : DECIMAL(10,2)
+      max_discount : DECIMAL(10,2)
+      max_uses : INTEGER
+    * used_count : INTEGER <<default: 0>>
+      max_uses_per_user : INTEGER <<default: 1>>
+    * valid_from : TIMESTAMP
+    * valid_until : TIMESTAMP
+    * is_active : BOOLEAN <<default: true>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+note right of coupons
+  type ∈ {
+    'percent',
+    'fixed_amount',
+    'free_shipping'
+  }
+  max_discount — потолок
+  скидки для percent.
+  max_uses = NULL —
+  без ограничения.
+end note
+
+entity "coupon_usages" as coupon_usages {
+    * **id** : UUID <<PK>>
+    --
+    * coupon_id : UUID <<FK>>
+    * user_id : UUID <<FK>>
+    * order_id : UUID <<FK>>
+    * discount_amount : DECIMAL(10,2)
+    * created_at : TIMESTAMP
+}
+
+' ═══════════════════════════════════════════════════
+' СПОСОБЫ ДОСТАВКИ
+' ═══════════════════════════════════════════════════
+
+entity "shipping_methods" as shipping {
+    * **id** : UUID <<PK>>
+    --
+    * name : VARCHAR(100)
+    * code : VARCHAR(50) <<UNIQUE>>
+    * price : DECIMAL(10,2)
+    * estimated_days_min : INTEGER
+    * estimated_days_max : INTEGER
+    * is_active : BOOLEAN <<default: true>>
+    * sort_order : INTEGER <<default: 0>>
+}
+
+note right of shipping
+  code ∈ {
+    'standard',
+    'express',
+    'pickup',
+    'courier'
+  }
+  Стоимость может
+  зависеть от региона —
+  расширяется доп. таблицей
+  в будущем.
+end note
+
+' ═══════════════════════════════════════════════════
+' КОРЗИНА (с поддержкой гостевой корзины)
+' ═══════════════════════════════════════════════════
+
+entity "carts" as carts {
+    * **id** : UUID <<PK>>
+    --
+      user_id : UUID <<FK, nullable>>
+      session_token : VARCHAR(255) <<UNIQUE, nullable>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+note right of carts
+  Гостевая корзина:
+  user_id = NULL,
+  session_token заполнен.
+  При логине — merge
+  гостевой корзины
+  в корзину пользователя.
+  CHECK: user_id IS NOT NULL
+  OR session_token IS NOT NULL
+end note
+
+entity "cart_items" as cart_items {
+    * **id** : UUID <<PK>>
+    --
+    * cart_id : UUID <<FK>>
+    * product_id : UUID <<FK>>
+      variant_id : UUID <<FK, nullable>>
+    * quantity : INTEGER
+    --
+    <<UNIQUE(cart_id, product_id, variant_id)>>
+}
+
+note right of cart_items
+  variant_id заполняется,
+  если у товара есть
+  варианты (размер/цвет).
+  Если вариантов нет —
+  variant_id = NULL.
+end note
+
+' ═══════════════════════════════════════════════════
+' ЗАКАЗЫ
+' ═══════════════════════════════════════════════════
+
+entity "orders" as orders {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * address_snapshot : JSONB
+    * status : VARCHAR(20)
+    * total_amount : DECIMAL(12,2)
+      discount_amount : DECIMAL(10,2) <<default: 0.00>>
+      shipping_amount : DECIMAL(10,2) <<default: 0.00>>
+      coupon_id : UUID <<FK, nullable>>
+      shipping_method_id : UUID <<FK, nullable>>
+      tracking_number : VARCHAR(255) <<nullable>>
+      carrier : VARCHAR(100) <<nullable>>
+    * created_at : TIMESTAMP
+    * updated_at : TIMESTAMP
+}
+
+note right of orders
+  status ∈ {
+    'pending',
+    'paid',
+    'processing',
+    'shipped',
+    'delivered',
+    'cancelled',
+    'return_requested',
+    'returned'
+  }
+  address_snapshot — копия
+  адреса на момент заказа
+  (JSONB), не FK.
+  total_amount = сумма items
+  — discount + shipping.
+  tracking_number заполняется
+  при переходе в 'shipped'.
+end note
+
+entity "order_items" as order_items {
+    * **id** : UUID <<PK>>
+    --
+    * order_id : UUID <<FK>>
+    * product_id : UUID <<FK>>
+      variant_id : UUID <<FK, nullable>>
+    * product_name : VARCHAR(255)
+      variant_name : VARCHAR(255) <<nullable>>
+    * quantity : INTEGER
+    * price_at_purchase : DECIMAL(10,2)
+}
+
+' ═══════════════════════════════════════════════════
+' ПЛАТЕЖИ И ВОЗВРАТЫ
+' ═══════════════════════════════════════════════════
+
+entity "payments" as payments {
+    * **id** : UUID <<PK>>
+    --
+    * order_id : UUID <<FK>>
+    * amount : DECIMAL(12,2)
+    * status : VARCHAR(20)
+    * method : VARCHAR(20)
+      gateway_transaction_id : VARCHAR(255)
+      saved_payment_method_id : UUID <<FK>>
+      idempotency_key : VARCHAR(255) <<UNIQUE>>
+    * created_at : TIMESTAMP
+      webhook_received_at : TIMESTAMP
+}
+
+note right of payments
+  status ∈ {
+    'pending',
+    'completed',
+    'failed',
+    'refunded',
+    'partially_refunded'
+  }
+  idempotency_key —
+  для предотвращения
+  дублирования платежей.
+  webhook_received_at —
+  время подтверждения
+  от платежного шлюза.
+end note
+
+entity "refunds" as refunds {
+    * **id** : UUID <<PK>>
+    --
+    * order_id : UUID <<FK>>
+    * payment_id : UUID <<FK>>
+    * type : VARCHAR(20) <<default: 'full'>>
+    * reason : TEXT
+    * amount : DECIMAL(12,2)
+    * status : VARCHAR(20)
+      admin_comment : TEXT
+      gateway_refund_id : VARCHAR(255)
+    * requested_at : TIMESTAMP
+      processed_at : TIMESTAMP
+    * created_by_user_id : UUID <<FK>>
+      processed_by_admin_id : UUID <<FK>>
+}
+
+note right of refunds
+  type ∈ {
+    'full',
+    'partial'
+  }
+  status ∈ {
+    'requested',
+    'approved',
+    'rejected',
+    'completed'
+  }
+  Для partial — детали
+  в refund_items.
+  amount = SUM(refund_items.amount)
+  для partial refund.
+end note
+
+entity "refund_items" as refund_items {
+    * **id** : UUID <<PK>>
+    --
+    * refund_id : UUID <<FK>>
+    * order_item_id : UUID <<FK>>
+    * quantity : INTEGER
+    * amount : DECIMAL(10,2)
+}
+
+note right of refund_items
+  Позволяет возвращать
+  отдельные позиции заказа.
+  quantity ≤ order_item.quantity
+  amount = quantity × price_at_purchase
+  (или произвольная сумма
+  по решению админа).
+end note
+
+' ═══════════════════════════════════════════════════
+' УВЕДОМЛЕНИЯ
+' ═══════════════════════════════════════════════════
+
+entity "notifications" as notifications {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * type : VARCHAR(50)
+    * title : VARCHAR(255)
+    * body : TEXT
+      data : JSONB
+    * is_read : BOOLEAN <<default: false>>
+    * created_at : TIMESTAMP
+      read_at : TIMESTAMP
+}
+
+note right of notifications
+  type ∈ {
+    'order_status',
+    'refund_status',
+    'review_moderated',
+    'promo',
+    'system',
+    'price_drop'
+  }
+  data — доп. контекст
+  (order_id, product_id и т.д.)
+  Доставка: in-app + WebSocket
+  (real-time push).
+end note
+
+' ═══════════════════════════════════════════════════
+' GDPR И АУДИТ
+' ═══════════════════════════════════════════════════
+
+entity "gdpr_consents" as gdpr {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * consent_type : VARCHAR(50)
+    * granted : BOOLEAN
+    * ip_address : INET
+    * user_agent : TEXT
+    * created_at : TIMESTAMP
+}
+
+note right of gdpr
+  consent_type ∈ {
+    'privacy_policy',
+    'marketing_emails',
+    'data_processing',
+    'cookie_analytics'
+  }
+end note
+
+entity "gdpr_data_requests" as gdpr_req {
+    * **id** : UUID <<PK>>
+    --
+    * user_id : UUID <<FK>>
+    * request_type : VARCHAR(20)
+    * status : VARCHAR(20)
+      download_url : VARCHAR(500)
+      expires_at : TIMESTAMP
+    * created_at : TIMESTAMP
+      completed_at : TIMESTAMP
+}
+
+note right of gdpr_req
+  request_type ∈ {
+    'export',
+    'deletion'
+  }
+  status ∈ {
+    'pending',
+    'processing',
+    'completed',
+    'failed'
+  }
+end note
+
+entity "audit_log" as audit {
+    * **id** : BIGSERIAL <<PK>>
+    --
+    * entity_type : VARCHAR(50)
+    * entity_id : UUID
+    * action : VARCHAR(20)
+    * actor_id : UUID <<FK, nullable>>
+    * actor_role : VARCHAR(20)
+      changes : JSONB
+      ip_address : INET
+    * created_at : TIMESTAMP
+}
+
+note right of audit
+  action ∈ {
+    'create', 'update',
+    'delete', 'login',
+    'logout', 'export',
+    'gdpr_delete',
+    'block_user',
+    'unblock_user',
+    'moderate_review'
+  }
+  Append-only таблица.
+  Партиционирование
+  по created_at.
+end note
+
+' ═══════════════════════════════════════════════════
+' RELATIONSHIPS
+' ═══════════════════════════════════════════════════
+
+' Auth & Security
+users        ||--o{  social             : "linked accounts"
+users        ||--o{  prt                : "password reset"
+users        ||--o{  evt                : "email verification"
+users        ||--o{  rtokens            : "refresh tokens"
+users        ||--o|  twofa              : "2FA secret"
+
+' Profile
+users        ||--o{  addresses          : "delivery addresses"
+users        ||--o{  spm                : "saved cards"
+
+' Cart
+users        |o--o|  carts              : "has cart"
+carts        ||--o{  cart_items         : "contains"
+cart_items   }o--||  products           : "references product"
+cart_items   }o--o|  variants           : "references variant"
+
+' Catalog
+categories   ||--o{  products           : "contains"
+categories   |o--o{  categories         : "parent"
+products     ||--o{  variants           : "has variants"
+products     ||--o{  images             : "has images"
+
+' Reviews
+users        ||--o{  reviews            : "writes"
+products     ||--o{  reviews            : "reviewed"
+
+' Wishlists
+users        ||--o|  wishlists          : "has wishlist"
+wishlists    ||--o{  wishlist_items     : "contains"
+wishlist_items }o--||  products         : "references"
+
+' Coupons
+coupons      ||--o{  coupon_usages      : "used"
+coupon_usages }o--||  users             : "by user"
+coupon_usages }o--||  orders            : "on order"
+
+' Orders
+users        ||--o{  orders             : "places"
+orders       ||--o{  order_items        : "contains"
+order_items  }o--||  products           : "references product"
+order_items  }o--o|  variants           : "references variant"
+orders       }o--o|  coupons            : "applies coupon"
+orders       }o--o|  shipping           : "shipping method"
+
+' Payments
+orders       ||--o{  payments           : "paid by"
+payments     }o--o|  spm                : "using saved card"
+
+' Refunds
+orders       ||--o{  refunds            : "refund for"
+refunds      }o--||  payments           : "refund of payment"
+refunds      ||--o{  refund_items       : "refund lines"
+refund_items }o--||  order_items        : "for order item"
+
+' Notifications
+users        ||--o{  notifications      : "receives"
+
+' GDPR
+users        ||--o{  gdpr               : "consents"
+users        ||--o{  gdpr_req           : "data requests"
+
+' Audit
+users        ||--o{  audit              : "actions"
+
+@enduml

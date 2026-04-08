@@ -1,0 +1,181 @@
+@startuml Sequence_Admin
+title Диаграмма последовательности — Админ-панель (товары, варианты, заказы, пользователи, купоны, статистика)
+
+actor       "Администратор"  as Admin
+participant "Admin Panel"    as AdminSPA
+participant "API Backend\n(Symfony)" as API
+participant "Redis"          as Redis
+database    "PostgreSQL"     as DB
+participant "CDN / S3"       as CDN
+participant "MeiliSearch"    as Search
+participant "WebSocket\n(Mercure)" as WS
+participant "Email\n(async)" as Email
+
+== Авторизация администратора ==
+Admin -> AdminSPA : Вводит email и пароль
+AdminSPA -> API : POST /api/v1/auth/login\n{email, password}
+API -> DB : SELECT user + user_2fa_secrets\nWHERE email = ?\nAND role IN ('admin', 'super_admin')
+
+alt 2FA включена
+    API --> AdminSPA : 200 OK {requires_2fa: true}
+    Admin -> AdminSPA : Вводит TOTP-код
+    AdminSPA -> API : POST /api/v1/auth/2fa/verify\n{2fa_token, code}
+end
+
+API -> API : Проверка пароля + генерация JWT\n(с claim role: 'admin')
+API --> AdminSPA : 200 OK {user, access_token}
+AdminSPA --> Admin : Вход в админ-панель
+
+== Управление товарами — Создание с вариантами ==
+Admin -> AdminSPA : Заполняет карточку товара\n(name, price, description,\ncategory, изображения)\n+ варианты (размер/цвет/SKU)
+
+' Upload multiple images
+AdminSPA -> API : POST /api/v1/admin/products/upload-image\n(multipart/form-data) × N
+loop Для каждого изображения
+    API -> API : Валидация файла\n(тип, размер ≤ 5MB,\nantivirus scan)
+    API -> API : Оптимизация\n(resize, webp conversion)
+    API -> CDN : PUT /images/{uuid}.webp
+    CDN --> API : OK {image_url}
+end
+API --> AdminSPA : 200 OK [{image_urls}]
+
+AdminSPA -> API : POST /api/v1/admin/products\n{name, price, description,\ncategory_id, sku, stock,\nimages: [{url, alt_text, sort_order}]}
+API -> API : Валидация данных\n(Symfony Validator)
+API -> DB : BEGIN TRANSACTION
+API -> DB : INSERT INTO products
+API -> DB : INSERT INTO product_images (batch)
+API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'product',\nactor_role: 'admin')
+API -> DB : COMMIT
+API -> Redis : DEL cache:products:* (инвалидация)
+API ->> Search : [async] Индексация нового товара
+API --> AdminSPA : 201 Created {product}
+AdminSPA --> Admin : Товар создан
+
+' Add variants
+Admin -> AdminSPA : Добавляет варианты
+AdminSPA -> API : POST /api/v1/admin/products/{id}/variants\n[{sku, name: "Красный / M",\nprice_override: null, stock: 50,\nattributes: {color: "Красный", size: "M"}},\n...]
+API -> DB : INSERT INTO product_variants (batch)
+API -> DB : UPDATE products\nSET stock = SUM(variants.stock)
+API -> Redis : DEL cache:product:{id}
+API ->> Search : [async] Обновить индекс товара
+API --> AdminSPA : 201 Created [{variants}]
+AdminSPA --> Admin : Варианты добавлены
+
+== Управление товарами — Обновление ==
+Admin -> AdminSPA : Редактирует цену товара
+AdminSPA -> API : PATCH /api/v1/admin/products/{id}\n{price: 2999.99}
+API -> DB : UPDATE products SET price = ?\nWHERE id = ?
+API -> DB : INSERT INTO audit_log\n(action: 'update', changes: {price: {old, new}})
+API -> Redis : DEL cache:product:{id}\nDEL cache:products:*
+API ->> Search : [async] Обновить индекс (цена)
+API --> AdminSPA : 200 OK {product}
+AdminSPA --> Admin : Товар обновлён
+
+== Управление заказами ==
+Admin -> AdminSPA : Открывает список заказов
+
+AdminSPA -> API : GET /api/v1/admin/orders\n?status=paid&page=1
+API -> DB : SELECT orders + order_items\n+ users + variants\nWHERE status = 'paid'\nORDER BY created_at DESC
+API --> AdminSPA : 200 OK {items, pagination}
+AdminSPA --> Admin : Список заказов
+
+Admin -> AdminSPA : Меняет статус заказа на "shipped"\n+ добавляет трекинг
+AdminSPA -> API : PATCH /api/v1/admin/orders/{id}\n{status: 'shipped',\ntracking_number: 'RU123456789',\ncarrier: 'СДЭК'}
+API -> DB : SELECT order WHERE id = ?
+API -> API : Проверка допустимого\nперехода статуса\n(paid → shipped: OK)
+API -> DB : UPDATE orders\nSET status = 'shipped',\ntracking_number = ?,\ncarrier = ?
+API -> DB : INSERT INTO audit_log\n(action: 'update', entity: 'order',\nchanges: {status: {old: 'paid', new: 'shipped'},\ntracking_number, carrier})
+
+' Notifications
+API ->> Email : [async] "Ваш заказ отправлен.\nТрекинг: RU123456789 (СДЭК)"
+API ->> WS : [push] Notification: order_status
+API -> DB : INSERT INTO notifications\n{user_id, type: 'order_status',\ntitle: 'Заказ отправлен',\ndata: {tracking_number, carrier}}
+
+API --> AdminSPA : 200 OK {order}
+AdminSPA --> Admin : Статус обновлён
+
+== Управление пользователями ==
+Admin -> AdminSPA : Открывает список пользователей
+
+AdminSPA -> API : GET /api/v1/admin/users\n?page=1&search=ivan&role=customer
+API -> DB : SELECT users\nWHERE (name ILIKE '%ivan%'\nOR email ILIKE '%ivan%')\nAND role = 'customer'\nORDER BY created_at DESC
+API --> AdminSPA : 200 OK {items, pagination}
+AdminSPA --> Admin : Список пользователей
+
+Admin -> AdminSPA : Просматривает профиль
+AdminSPA -> API : GET /api/v1/admin/users/{id}
+API -> DB : SELECT user + orders_count\n+ total_spent + last_order_at
+API --> AdminSPA : 200 OK {user, stats}
+AdminSPA --> Admin : Профиль пользователя\n+ статистика заказов
+
+== Блокировка пользователя ==
+Admin -> AdminSPA : Блокирует пользователя\n(нарушение правил)
+AdminSPA -> API : PATCH /api/v1/admin/users/{id}\n{is_active: false,\nblock_reason: "Мошенничество"}
+
+API -> DB : BEGIN TRANSACTION
+API -> DB : UPDATE users SET is_active = false
+API -> DB : DELETE FROM refresh_tokens\nWHERE user_id = ? (отзыв всех сессий)
+API -> DB : INSERT INTO audit_log\n(action: 'block_user',\nchanges: {reason: "Мошенничество"})
+API -> DB : COMMIT
+
+API ->> Email : [async] "Ваш аккаунт заблокирован.\nПричина: ..."
+API -> DB : INSERT INTO notifications\n{type: 'system', title: 'Аккаунт заблокирован'}
+
+API --> AdminSPA : 200 OK {user}
+AdminSPA --> Admin : Пользователь заблокирован
+
+== Разблокировка пользователя ==
+Admin -> AdminSPA : Разблокирует пользователя
+AdminSPA -> API : PATCH /api/v1/admin/users/{id}\n{is_active: true}
+API -> DB : UPDATE users SET is_active = true
+API -> DB : INSERT INTO audit_log\n(action: 'unblock_user')
+API ->> Email : [async] "Ваш аккаунт разблокирован"
+API --> AdminSPA : 200 OK
+AdminSPA --> Admin : Пользователь разблокирован
+
+== Управление купонами — Создание ==
+Admin -> AdminSPA : Создаёт промо-код
+AdminSPA -> API : POST /api/v1/admin/coupons\n{code: "SPRING2025",\ntype: "percent", value: 15,\nmin_order_amount: 1000,\nmax_discount: 5000,\nmax_uses: 1000,\nmax_uses_per_user: 1,\nvalid_from, valid_until}
+
+API -> API : Валидация данных
+API -> DB : INSERT INTO coupons
+API -> DB : INSERT INTO audit_log\n(action: 'create', entity: 'coupon')
+API --> AdminSPA : 201 Created {coupon}
+AdminSPA --> Admin : Купон создан
+
+== Управление купонами — Список ==
+Admin -> AdminSPA : Просматривает купоны
+AdminSPA -> API : GET /api/v1/admin/coupons\n?is_active=true
+API -> DB : SELECT coupons\n+ used_count, max_uses\nORDER BY created_at DESC
+API --> AdminSPA : 200 OK {coupons}
+AdminSPA --> Admin : Список купонов\n(использовано / лимит)
+
+== Управление купонами — Деактивация ==
+Admin -> AdminSPA : Деактивирует купон
+AdminSPA -> API : PATCH /api/v1/admin/coupons/{id}\n{is_active: false}
+API -> DB : UPDATE coupons SET is_active = false
+API -> DB : INSERT INTO audit_log\n(action: 'update', entity: 'coupon')
+API --> AdminSPA : 200 OK
+AdminSPA --> Admin : Купон деактивирован
+
+== Статистика продаж ==
+Admin -> AdminSPA : Открывает дашборд
+
+AdminSPA -> API : GET /api/v1/admin/stats/dashboard
+API -> Redis : GET cache:admin:dashboard
+alt Cache HIT (TTL 5 мин)
+    Redis --> API : cached stats
+else Cache MISS
+    API -> DB : SELECT COUNT(*) as total_orders,\nSUM(total_amount) as revenue,\nSUM(discount_amount) as total_discounts,\nCOUNT(DISTINCT user_id) as customers\nFROM orders WHERE status != 'cancelled'\nAND created_at >= current_month()
+    API -> DB : SELECT COUNT(*) as pending_refunds\nFROM refunds WHERE status = 'requested'
+    API -> DB : SELECT COUNT(*) as pending_reviews\nFROM reviews WHERE is_moderated = false
+    API -> DB : SELECT category_name,\nSUM(quantity) as sold\nFROM order_items\nGROUP BY category\nORDER BY sold DESC LIMIT 10
+    API -> DB : SELECT code, used_count,\ndiscount_total\nFROM coupons\nORDER BY used_count DESC LIMIT 5
+    DB --> API : Агрегированные данные
+    API -> Redis : SET cache:admin:dashboard EX 300
+end
+
+API --> AdminSPA : 200 OK {\n  orders_count, revenue,\n  total_discounts,\n  customers_count,\n  pending_refunds,\n  pending_reviews,\n  top_categories,\n  top_coupons\n}
+AdminSPA --> Admin : Дашборд со статистикой
+
+@enduml
